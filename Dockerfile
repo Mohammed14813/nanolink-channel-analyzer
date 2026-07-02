@@ -1,13 +1,14 @@
 FROM php:8.2-cli
 
-# تثبيت أداة Composer لتجهيز مكتبات مشروعك
-COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+# تثبيت إضافات curl الهامة لعمل البوت بشكل مستقر
+RUN apt-get update && apt-get install -y \
+    libcurl4-openssl-dev \
+    pkg-config \
+    ssl-cert \
+    && docker-php-ext-install curl
 
 WORKDIR /app
 COPY . /app
 
-# تثبيت المكتبات (مثل ملفات الـ vendor الخاصة بـ CakePHP المتوافقة مع ملف .gitignore)
-RUN composer install --no-dev --optimize-autoloader
-
-# الأمر الفعلي لتشغيل ملفك الرئيسي
+# تشغيل ملف البوت الرئيسي مباشرة
 CMD ["php", "main.php"]
