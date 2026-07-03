@@ -317,7 +317,7 @@ function handleStatus($chatId, $bot) {
     $bot->sendMessage($chatId, $message, 'Markdown');
 }
 
-// ===== دوال معالجة الملفات (مختصرة) =====
+// ===== دوال معالجة الملفات =====
 function handleList($chatId, $bot) {
     $files = glob('*.php');
     $protected = ['index.php', 'config.php', 'install.php'];
