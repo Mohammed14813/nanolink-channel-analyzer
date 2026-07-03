@@ -5,7 +5,7 @@
  */
 
 // ===== الإعدادات الأساسية =====
-define('BOT_TOKEN', 'YOUR_BOT_TOKEN_HERE'); // ضع توكن البوت هنا
+define('BOT_TOKEN', '8618953153:AAHL-XHVRCc4gwoiA2QiH2SOPGqyRDnkILI'); // ضع توكن البوت هنا
 define('ADMIN_IDS', ['7674991705', '8175892304']); // أرقام الإدمن
 define('VERSION', '2.0');
 define('KEEP_ALIVE_INTERVAL', 300); // 5 دقائق (بالثواني)
