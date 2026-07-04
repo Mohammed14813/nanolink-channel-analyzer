@@ -1,6 +1,6 @@
 <?php
 // ========== الإعدادات الأساسية ==========
-define('TOKEN', '8618953153:AAHL-XHVRCc4gwoiA2QiH2SOPGqyRDnkILI');        // ضع التوكن
+define('TOKEN', '8594344279:AAHqatLDCWB6Xmo8p-p-f9A6JiDfhO6n_2k');        // ضع التوكن الحقيقي
 define('ADMINS', ['7674991705', '8175892304']); // أرقام الإدمن
 define('KEEP_ALIVE_INTERVAL', 300);            // 5 دقائق
 
@@ -33,7 +33,7 @@ function updateActivity() {
     file_put_contents(__DIR__ . '/.last_activity', time());
 }
 
-function checkKeepAlive($bot) {
+function checkKeepAlive() {
     $last = @file_get_contents(__DIR__ . '/.last_activity');
     if (!$last) {
         updateActivity();
@@ -41,11 +41,10 @@ function checkKeepAlive($bot) {
     }
     $diff = time() - (int)$last;
     if ($diff >= KEEP_ALIVE_INTERVAL) {
-        // إرسال إشعار لكل الإدمن
         foreach (ADMINS as $admin) {
             send($admin, "🔄 *البوت لا يزال يعمل* (مقاوم للنوم)\n⏱️ آخر نشاط: " . round($diff/60,1) . " دقيقة مضت\n✅ الحالة: مستقرة");
         }
-        updateActivity(); // تحديث بعد الإشعار
+        updateActivity();
     }
 }
 
@@ -54,10 +53,17 @@ $update = json_decode(file_get_contents('php://input'), true);
 
 // إذا لم يكن هناك تحديث (زيارة مباشرة للملف)
 if (!$update) {
-    // تشغيل نظام Keep-Alive عند الزيارة المباشرة
-    checkKeepAlive(null);
+    // تعيين Webhook تلقائياً
+    $webhookUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https' : 'http') 
+                  . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+    $result = bot('setWebhook', ['url' => $webhookUrl]);
+    if ($result['ok']) {
+        echo "✅ Webhook تم تعيينه بنجاح على: $webhookUrl\n";
+        echo "🔄 البوت يعمل - Keep-Alive نشط\n";
+    } else {
+        echo "❌ فشل تعيين Webhook: " . ($result['description'] ?? 'خطأ غير معروف');
+    }
     updateActivity();
-    echo "✅ البوت يعمل - Keep-Alive نشط";
     exit;
 }
 
@@ -169,7 +175,6 @@ switch ($cmd) {
             send($chat, "❌ الملف غير موجود");
             break;
         }
-        // تشغيل الملف عن طريق طلب HTTP داخلي
         $protocol = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on') ? 'https' : 'http';
         $host = $_SERVER['HTTP_HOST'];
         $url = $protocol . '://' . $host . '/' . $file;
@@ -242,6 +247,6 @@ if (!file_exists(__DIR__ . '/.uptime')) {
 }
 
 // تنفيذ Keep-Alive في نهاية كل طلب
-checkKeepAlive(null);
+checkKeepAlive();
 updateActivity();
 ?>
