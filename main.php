@@ -1,6 +1,6 @@
 <?php
 // ========== الإعدادات الأساسية ==========
-define('TOKEN', '8594344279:AAHqatLDCWB6Xmo8p-p-f9A6JiDfhO6n_2k');        // ضع التوكن الحقيقي
+define('TOKEN', '8618953153:AAHL-XHVRCc4gwoiA2QiH2SOPGqyRDnkILI');        // ضع التوكن الحقيقي
 define('ADMINS', ['7674991705', '8175892304']); // أرقام الإدمن
 define('KEEP_ALIVE_INTERVAL', 300);            // 5 دقائق
 
