@@ -1,13 +1,7 @@
 <?php
-// ========== الإعدادات الأساسية ==========
 define('TOKEN', '8618953153:AAHL-XHVRCc4gwoiA2QiH2SOPGqyRDnkILI');
 define('ADMINS', ['7674991705', '8175892304']);
 
-// ========== منع النوم ==========
-set_time_limit(0);
-ignore_user_abort(true);
-
-// ========== دالة الاتصال بالبوت ==========
 function bot($method, $data = []) {
     $url = "https://api.telegram.org/bot" . TOKEN . "/" . $method;
     $ch = curl_init();
@@ -182,25 +176,13 @@ function handleUpdate($update) {
     }
 }
 
-// ========== تشغيل البوت بـ Polling (بدون Webhook) ==========
-echo "✅ البوت يعمل الآن بطريقة Polling...\n";
-echo "🔄 ينتظر الأوامر...\n\n";
-
-$lastUpdateId = 0;
-while (true) {
-    $updates = bot('getUpdates', [
-        'offset' => $lastUpdateId + 1,
-        'timeout' => 30
-    ]);
-    
-    if (isset($updates['result'])) {
-        foreach ($updates['result'] as $update) {
-            $lastUpdateId = $update['update_id'];
-            handleUpdate($update);
-        }
-    }
-    
-    // انتظر ثانية قبل الطلب التالي (لتخفيف الضغط)
-    sleep(1);
+// ========== تشغيل الـ Webhook ==========
+$input = file_get_contents('php://input');
+if ($input) {
+    $update = json_decode($input, true);
+    handleUpdate($update);
+} else {
+    // صفحة معلومات للتحقق
+    echo "✅ Bot is running via Webhook";
 }
 ?>
