@@ -28,11 +28,11 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --sdk_root="${ANDROID_SDK_ROOT}" --licenses > /dev/null || true
-
-      - name: Install Android SDK packages
-        run: sdkmanager --sdk_root="${ANDROID_SDK_ROOT}" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          accept-android-sdk-licenses: true
 
       - name: Install JavaScript dependencies
         run: npm ci
