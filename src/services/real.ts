@@ -71,13 +71,17 @@ function detectFamily(model: string, details: Record<string, unknown>): AirOsSna
 }
 function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
   const raw = error instanceof Error ? error.message : String(error);
+  const requestContext = raw.match(/\[(?:GET|POST) ([^\]]+)\]/i)?.[1];
   if (/HTTP 302/i.test(raw)) return new Error('العلبة أعادت توجيه الطلب (HTTP 302). غالبًا تفرض HTTPS؛ اختر HTTPS والمنفذ 443 من إعدادات الاتصال.');
   if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة بين الفحص ومحاولة الدخول. أعد المحاولة؛ لم تُرسل بيانات الدخول عبر الشهادة الجديدة.');
   if (/SSLHandshakeException|CertPathValidatorException|certificate|trust anchor|SSLHandshake/i.test(raw)) {
     return new Error(`تعذر إكمال مصافحة HTTPS مع شهادة العلبة. التطبيق يتعامل مع التحذير تلقائيًا ولا يحتاج موافقة يدوية. التفاصيل التقنية: ${raw}`);
   }
   if (/ConnectException|ECONNREFUSED|Connection refused/i.test(raw)) return new Error(`تم الوصول إلى الشبكة لكن المنفذ ${protocol === 'https' ? '443/HTTPS' : '80/HTTP'} يرفض الاتصال. تحقق من منفذ الإدارة والبروتوكول.`);
-  if (/SocketTimeoutException|timeout|timed out/i.test(raw)) return new Error('انتهت مهلة الوصول إلى منفذ إدارة العلبة. تحقق من عنوان IP وإعداد عزل العملاء أو جدار الحماية.');
+  if (/SocketTimeoutException|timeout|timed out/i.test(raw)) {
+    const stage = requestContext ? ` أثناء طلب ${requestContext}` : ' أثناء فحص شهادة HTTPS قبل تسجيل الدخول';
+    return new Error(`انتهت المهلة${stage}. المنفذ 443 يرد على فحص TCP، لكن طلب التطبيق لم يكتمل. أرسل هذه الرسالة كاملة للتشخيص.`);
+  }
   if (/UnknownHostException|unable to resolve/i.test(raw)) return new Error('تعذر العثور على عنوان الجهاز. راجع عنوان IP.');
   if (/failed to fetch|network|cleartext/i.test(raw)) return new Error(protocol === 'https'
     ? 'تعذر إكمال اتصال HTTPS. تحقق من منفذ الإدارة أو أعد تأكيد شهادة الجهاز.'
@@ -108,7 +112,8 @@ export async function probeDeviceCertificate(input: ConnectInput): Promise<Certi
     // This request reads only the certificate and sends no username or password.
     return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/` });
   } catch (error) {
-    throw errorForNetwork(error, 'https');
+    const detail = error instanceof Error ? error.message : String(error);
+    throw errorForNetwork(new Error(`[GET / certificate-probe] ${detail}`), 'https');
   }
 }
 
@@ -121,10 +126,16 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = contentType;
     if (sessionCookie) headers.Cookie = sessionCookie;
-    const response = await AirOsHttp.request({
-      url: `${baseUrl}${path}`, method, headers, data: body,
-      tlsPin: input.protocol === 'https' ? tlsPin : undefined,
-    });
+    let response: NativeResponse;
+    try {
+      response = await AirOsHttp.request({
+        url: `${baseUrl}${path}`, method, headers, data: body,
+        tlsPin: input.protocol === 'https' ? tlsPin : undefined,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`[${method} ${path}] ${detail}`);
+    }
     const refreshedCookie = parseSetCookie(response.headers ?? {});
     if (refreshedCookie) sessionCookie = refreshedCookie;
     if (response.status === 401 || response.status === 403) throw new Error('رفض الجهاز تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور.');
