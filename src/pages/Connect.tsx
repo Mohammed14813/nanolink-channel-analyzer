@@ -1,6 +1,6 @@
 import { FormEvent, useState } from 'react';
 import { Btn, Card, Field, inp } from '../components/ui';
-import { CertificateInfo, connectReal, ConnectInput, DeviceProtocol, probeDeviceCertificate, RealConnection } from '../services/real';
+import { connectReal, ConnectInput, DeviceProtocol, probeDeviceCertificate, RealConnection } from '../services/real';
 
 export default function Connect({ onConnected }: { onConnected: (connection: RealConnection) => void }) {
   const [ip, setIp] = useState('');
@@ -11,14 +11,9 @@ export default function Connect({ onConnected }: { onConnected: (connection: Rea
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [pending, setPending] = useState<ConnectInput | null>(null);
-  const [certificate, setCertificate] = useState<CertificateInfo | null>(null);
-
   async function finishConnection(input: ConnectInput, tlsPin = '') {
     const connection = await connectReal(input, tlsPin);
     setPassword('');
-    setCertificate(null);
-    setPending(null);
     onConnected(connection);
   }
 
@@ -31,8 +26,7 @@ export default function Connect({ onConnected }: { onConnected: (connection: Rea
     try {
       if (protocol === 'https') {
         const info = await probeDeviceCertificate(input);
-        setPending(input);
-        setCertificate(info);
+        await finishConnection(input, info.sha256);
       } else {
         await finishConnection(input);
       }
@@ -41,21 +35,6 @@ export default function Connect({ onConnected }: { onConnected: (connection: Rea
     } finally {
       setBusy(false);
     }
-  }
-
-  async function approveCertificate() {
-    if (!pending || !certificate || busy) return;
-    setBusy(true);
-    setError('');
-    try { await finishConnection(pending, certificate.sha256); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر تسجيل الدخول إلى العلبة.'); }
-    finally { setBusy(false); }
-  }
-
-  function cancelCertificate() {
-    setCertificate(null);
-    setPending(null);
-    setPassword('');
   }
 
   return (
@@ -96,28 +75,8 @@ export default function Connect({ onConnected }: { onConnected: (connection: Rea
             <Btn disabled={busy}>{busy ? 'جارٍ التحقق من الجهاز...' : 'اتصال وفحص الدخول'}</Btn>
           </form>
         </Card>
-        <p className="text-center text-xs text-slate-500">كلمة المرور لا تُرسل إلى خدمة خارجية ولا تُحفظ في التخزين الدائم. في HTTPS، لا تُرسل كلمة المرور إلا بعد موافقتك على بصمة شهادة هذا الجهاز.</p>
+        <p className="text-center text-xs text-slate-500">كلمة المرور لا تُرسل إلى خدمة خارجية ولا تُحفظ في التخزين الدائم. يتجاوز التطبيق تحذير شهادة العلبة الذاتية تلقائيًا، ويثبّت بصمتها لهذه الجلسة؛ أول اتصال لا يتحقق من الهوية عبر جهة شهادات موثوقة.</p>
       </section>
-
-      {certificate && pending && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4" role="dialog" aria-modal="true" aria-labelledby="certificate-title">
-        <Card className="w-full max-w-lg space-y-4 border-amber-500/40">
-          <div>
-            <h2 id="certificate-title" className="text-lg font-bold text-amber-200">تأكيد شهادة HTTPS للعلبة</h2>
-            <p className="mt-2 text-sm text-slate-200">Android لا يثق تلقائيًا بشهادة هذه العلبة، ولا توجد جهة خارجية تتحقق من هويتها عند أول اتصال. لم تُرسل كلمة المرور بعد. وافق فقط إذا كنت متأكدًا أن هذا عنوان جهازك وعلى شبكة موثوقة؛ سيُثبّت التطبيق البصمة لهذه الجلسة ويرفض أي شهادة مختلفة.</p>
-          </div>
-          <div className="space-y-2 rounded-lg bg-slate-950 p-3 text-xs">
-            <div><span className="text-slate-400">عنوان الجهاز: </span><b dir="ltr">{pending.ip}</b></div>
-            <div className="break-all"><span className="text-slate-400">Subject: </span><span dir="ltr">{certificate.subject}</span></div>
-            <div className="break-all"><span className="text-slate-400">Issuer: </span><span dir="ltr">{certificate.issuer}</span></div>
-            <div><span className="text-slate-400">صالحة حتى: </span><span dir="ltr">{certificate.validUntil}</span></div>
-            <div className="break-all"><span className="text-slate-400">بصمة SHA-256: </span><b dir="ltr">{certificate.sha256.match(/.{1,4}/g)?.join(':')}</b></div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Btn onClick={approveCertificate} disabled={busy}>{busy ? 'جارٍ الاتصال...' : 'أثق بهذه الشهادة وأتابع'}</Btn>
-            <Btn kind="sec" onClick={cancelCertificate} disabled={busy}>إلغاء وعدم إرسال كلمة المرور</Btn>
-          </div>
-        </Card>
-      </div>}
     </main>
   );
 }
