@@ -5,6 +5,11 @@ const config: CapacitorConfig = {
   appName: 'NanoLink Channel Analyzer',
   webDir: 'dist',
   bundledWebRuntime: false,
+  plugins: {
+    CapacitorHttp: {
+      enabled: true
+    }
+  },
   android: {
     backgroundColor: '#020617'
   }
