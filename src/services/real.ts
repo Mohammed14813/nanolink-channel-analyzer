@@ -121,6 +121,13 @@ export async function connectReal(input: ConnectInput): Promise<RealConnection> 
     const refreshedCookie = parseSetCookie(response.headers ?? {});
     if (refreshedCookie) sessionCookie = refreshedCookie;
     if (response.status === 401 || response.status === 403) throw new Error('رفض الجهاز تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور.');
+    if (response.status === 302) {
+      const location = Object.entries(response.headers ?? {}).find(([key]) => key.toLowerCase() === 'location')?.[1] ?? '';
+      if (input.protocol === 'http' && /^https:\/\//i.test(location)) {
+        throw new Error('العلبة تحوّل الاتصال من HTTP إلى HTTPS (302). افتح إعدادات الاتصال واختر HTTPS والمنفذ 443 ثم أعد تسجيل الدخول.');
+      }
+      throw new Error('العلبة أعادت توجيه الطلب (HTTP 302). تحقق من البروتوكول والمنفذ، واستخدم HTTPS إذا كانت واجهة الجهاز تفرض اتصالًا مشفرًا.');
+    }
     if (response.status < 200 || response.status >= 300) throw new Error(`رد الجهاز برمز HTTP ${response.status}.`);
     return parseJsonPayload(response.data);
   };
