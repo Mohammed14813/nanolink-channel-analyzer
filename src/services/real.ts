@@ -72,6 +72,10 @@ function detectFamily(model: string, details: Record<string, unknown>): AirOsSna
 function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
   const raw = error instanceof Error ? error.message : String(error);
   const requestContext = raw.match(/\[(?:GET|POST) ([^\]]+)\]/i)?.[1];
+  if (/HTTP 304/i.test(raw)) {
+    const route = requestContext ? ` على المسار ${requestContext}` : '';
+    return new Error(`رد الجهاز بالرمز 304 Not Modified${route}. هذا ليس تحويلًا مثل 302؛ لا توجد بيانات جديدة في الرد. إذا تكرر بعد تعطيل التخزين المؤقت، أرسل هذه الرسالة كاملة.`);
+  }
   if (/HTTP 302/i.test(raw)) return new Error('العلبة أعادت توجيه الطلب (HTTP 302). غالبًا تفرض HTTPS؛ اختر HTTPS والمنفذ 443 من إعدادات الاتصال.');
   if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة بين الفحص ومحاولة الدخول. أعد المحاولة؛ لم تُرسل بيانات الدخول عبر الشهادة الجديدة.');
   if (/SSLHandshakeException|CertPathValidatorException|certificate|trust anchor|SSLHandshake/i.test(raw)) {
@@ -123,7 +127,11 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
   const baseUrl = `${input.protocol}://${input.ip}:${port}`;
   let sessionCookie = '';
   const request = async (path: string, method: 'GET' | 'POST' = 'GET', body?: string, contentType = 'application/json'): Promise<Record<string, unknown>> => {
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Cache-Control': 'no-cache, no-store',
+      Pragma: 'no-cache',
+    };
     if (body !== undefined) headers['Content-Type'] = contentType;
     if (sessionCookie) headers.Cookie = sessionCookie;
     let response: NativeResponse;
@@ -139,8 +147,9 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     const refreshedCookie = parseSetCookie(response.headers ?? {});
     if (refreshedCookie) sessionCookie = refreshedCookie;
     if (response.status === 401 || response.status === 403) throw new Error('رفض الجهاز تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور.');
-    if (response.status === 302) throw new Error('HTTP 302 redirect');
-    if (response.status < 200 || response.status >= 300) throw new Error(`رد الجهاز برمز HTTP ${response.status}.`);
+    if (response.status === 302) throw new Error(`[${method} ${path}] HTTP 302 redirect`);
+    if (response.status === 304) throw new Error(`[${method} ${path}] HTTP 304 Not Modified`);
+    if (response.status < 200 || response.status >= 300) throw new Error(`[${method} ${path}] رد الجهاز برمز HTTP ${response.status}.`);
     return parseJsonPayload(response.data);
   };
   const authenticate = async () => {

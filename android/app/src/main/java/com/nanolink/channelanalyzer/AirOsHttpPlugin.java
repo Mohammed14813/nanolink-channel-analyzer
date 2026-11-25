@@ -36,6 +36,8 @@ public class AirOsHttpPlugin extends Plugin {
             URL url = new URL(urlText);
             requirePrivateLanHttps(url);
             connection = (HttpsURLConnection) url.openConnection();
+            connection.setUseCaches(false);
+            connection.setDefaultUseCaches(false);
             connection.setSSLSocketFactory(createTrustManager(null).getSocketFactory());
             connection.setHostnameVerifier(new HostnameVerifier() {
                 @Override public boolean verify(String hostname, SSLSession session) { return true; }
@@ -87,6 +89,8 @@ public class AirOsHttpPlugin extends Plugin {
             }
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
             connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setUseCaches(false);
+            connection.setDefaultUseCaches(false);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestMethod(method);
             JSObject headers = call.getObject("headers", new JSObject());
