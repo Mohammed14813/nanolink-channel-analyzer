@@ -72,9 +72,9 @@ function detectFamily(model: string, details: Record<string, unknown>): AirOsSna
 function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
   const raw = error instanceof Error ? error.message : String(error);
   if (/HTTP 302/i.test(raw)) return new Error('العلبة أعادت توجيه الطلب (HTTP 302). غالبًا تفرض HTTPS؛ اختر HTTPS والمنفذ 443 من إعدادات الاتصال.');
-  if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة منذ الموافقة عليها. افصل الاتصال وأعد الدخول لتأكيد البصمة الجديدة.');
+  if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة بين الفحص ومحاولة الدخول. أعد المحاولة؛ لم تُرسل بيانات الدخول عبر الشهادة الجديدة.');
   if (/SSLHandshakeException|CertPathValidatorException|certificate|trust anchor|SSLHandshake/i.test(raw)) {
-    return new Error('فشل التحقق من شهادة HTTPS. أعد المحاولة ووافق على بصمة شهادة العلبة الظاهرة قبل إرسال بيانات الدخول.');
+    return new Error(`تعذر إكمال مصافحة HTTPS مع شهادة العلبة. التطبيق يتعامل مع التحذير تلقائيًا ولا يحتاج موافقة يدوية. التفاصيل التقنية: ${raw}`);
   }
   if (/ConnectException|ECONNREFUSED|Connection refused/i.test(raw)) return new Error(`تم الوصول إلى الشبكة لكن المنفذ ${protocol === 'https' ? '443/HTTPS' : '80/HTTP'} يرفض الاتصال. تحقق من منفذ الإدارة والبروتوكول.`);
   if (/SocketTimeoutException|timeout|timed out/i.test(raw)) return new Error('انتهت مهلة الوصول إلى منفذ إدارة العلبة. تحقق من عنوان IP وإعداد عزل العملاء أو جدار الحماية.');
