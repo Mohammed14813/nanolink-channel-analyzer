@@ -71,9 +71,9 @@ function parseStation(raw: Record<string, unknown>): StationRow {
   return {
     name: pickFrom(raw, ['name', 'hostname', 'remote.hostname', 'remote.name'], toText),
     mac: pickFrom(raw, ['mac', 'remote.mac'], toMac),
-    ip: pickFrom(raw, ['lastip', 'ip', 'remote.ipaddr', 'remote.lastip'], toText),
+    ip: pickFrom(raw, ['lastip', 'ip', 'ipaddr', 'remote.ipaddr', 'remote.lastip', 'remote.ip', 'remote.ipv4'], toText),
     // Signal and noise are plausibility-checked so a unit or key mix-up shows as "غير متاح", not as a wrong number.
-    signalDbm: pickFrom(raw, ['signal', 'remote.signal'], toNumber, (n) => n >= -130 && n <= 0),
+    signalDbm: pickFrom(raw, ['signal', 'rssi', 'remote.signal', 'remote.rssi'], toNumber, (n) => n >= -130 && n <= 0),
     noiseDbm: pickFrom(raw, ['noisefloor', 'noise', 'remote.noisefloor'], toNumber, (n) => n >= -130 && n <= 0),
     distance: pickFrom(raw, ['distance', 'remote.distance'], toNumber, nonNegative),
     tx: pickFrom(raw, ['tx', 'tx_rate', 'txrate', 'remote.tx_rate'], toNumber, nonNegative),
@@ -83,7 +83,7 @@ function parseStation(raw: Record<string, unknown>): StationRow {
   };
 }
 
-export function parseMain(status: Record<string, unknown>): MainView {
+export function parseMain(status: Record<string, unknown>, extraStations: unknown[] = []): MainView {
   const notes: string[] = [];
   let stations: StationRow[] = [];
   let stationsSource: string | null = null;
@@ -100,6 +100,25 @@ export function parseMain(status: Record<string, unknown>): MainView {
   } else if (stations.length === 0) {
     notes.push('قائمة المحطات موجودة لكنها فارغة: لا محطات مرتبطة الآن، أو أن الجهاز يعمل كمحطة وليس كنقطة وصول.');
   }
+  // Merge the optional /sta.cgi list: fill only what status.cgi did not provide (matched by MAC).
+  const extraRows = extraStations.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)).map(parseStation);
+  if (extraRows.length) {
+    if (stationsSource === null) { stations = extraRows; stationsSource = 'sta.cgi'; }
+    else {
+      const byMac = new Map(extraRows.filter((row) => row.mac.value).map((row) => [row.mac.value as string, row]));
+      stations = stations.map((row) => {
+        const extra = row.mac.value ? byMac.get(row.mac.value) : undefined;
+        if (!extra) return row;
+        const merged = { ...row } as StationRow;
+        for (const key of Object.keys(row) as Array<keyof StationRow>) {
+          if (merged[key].value === null && extra[key].value !== null) (merged as unknown as Record<string, unknown>)[key] = { value: extra[key].value, source: `sta.cgi:${extra[key].source}` };
+        }
+        return merged;
+      });
+    }
+    const idx = notes.findIndex((n) => n.startsWith('لم تحتوِ') || n.startsWith('قائمة المحطات موجودة لكنها فارغة'));
+    if (idx >= 0 && stations.length) notes.splice(idx, 1);
+  }
   const frequencyMHz = pickFrom(status, ['wireless.frequency', 'wireless.freq'], toNumber, (n) => n >= 2000 && n <= 7200);
   if (frequencyMHz.value === null) {
     const rawFrequency = getPath(status, 'wireless.frequency');
@@ -110,6 +129,14 @@ export function parseMain(status: Record<string, unknown>): MainView {
   const channelWidthMHz = pickFrom(status, ['wireless.chanbw', 'wireless.channel_width', 'wireless.chwidth'], toNumber, (n) => KNOWN_WIDTHS.has(n));
   if (channelWidthMHz.value === null) notes.push('عرض القناة غير مؤكد في الاستجابة (wireless.chanbw). قد يتطلب هذا الإصدار قراءته من طلب آخر.');
   return { stations, stationsSource, frequencyMHz, channelWidthMHz, notes };
+}
+
+/** Signal quality label from dBm (display helper only; the raw dBm value is always shown too). */
+export function signalQuality(dbm: number): { label: string; tone: 'good' | 'ok' | 'weak' | 'bad' } {
+  if (dbm >= -65) return { label: 'ممتازة', tone: 'good' };
+  if (dbm >= -75) return { label: 'جيدة', tone: 'ok' };
+  if (dbm >= -85) return { label: 'ضعيفة', tone: 'weak' };
+  return { label: 'سيئة', tone: 'bad' };
 }
 
 export function formatUptime(seconds: number): string {

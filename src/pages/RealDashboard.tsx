@@ -1,11 +1,18 @@
 import { useState } from 'react';
 import { Btn, Card, Scroll, Td, Th } from '../components/ui';
 import { AirOsSnapshot, RealConnection } from '../services/real';
-import { formatUptime, parseMain, redactForSharing, Sourced } from '../services/airosView';
+import { formatUptime, parseMain, redactForSharing, signalQuality, Sourced } from '../services/airosView';
 
 const NA = <span className="text-slate-500">غير متاح</span>;
 function cell<T extends string | number>(field: Sourced<T>, render: (value: T) => string = String) {
   return field.value === null ? NA : <span title={`المصدر: ${field.source}`}>{render(field.value)}</span>;
+}
+
+const TONE: Record<string, string> = { good: 'bg-emerald-500/20 text-emerald-300', ok: 'bg-lime-500/20 text-lime-300', weak: 'bg-amber-500/20 text-amber-300', bad: 'bg-red-500/20 text-red-300' };
+function signalCell(field: Sourced<number>) {
+  if (field.value === null) return NA;
+  const q = signalQuality(field.value);
+  return <span title={`المصدر: ${field.source}`} className="inline-flex items-center gap-1"><b dir="ltr">{field.value} dBm</b><span className={`rounded px-1.5 py-0.5 text-[10px] ${TONE[q.tone]}`}>{q.label}</span></span>;
 }
 
 const labels: Record<string, string> = {
@@ -65,7 +72,7 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
   const [redact, setRedact] = useState(true);
   const [copied, setCopied] = useState(false);
   const fields = readFields(snapshot.status);
-  const main = parseMain(snapshot.status);
+  const main = parseMain(snapshot.status, snapshot.extraStations);
   const rawText = JSON.stringify(redact ? redactForSharing({ publicInfo: snapshot.publicInfo, status: snapshot.status }) : { publicInfo: snapshot.publicInfo, status: snapshot.status }, null, 2);
 
   async function copyRaw() {
@@ -113,13 +120,13 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
             {main.stationsSource && <span className="text-xs text-slate-400" dir="ltr">المصدر: {main.stationsSource}</span>}
           </div>
           {main.stations.length > 0 && <Scroll>
-            <thead><tr><Th>الجهاز</Th><Th>MAC</Th><Th>آخر IP</Th><Th>الإشارة (dBm)</Th><Th>Noise (dBm)</Th><Th>المسافة</Th><Th>TX</Th><Th>RX</Th><Th>CCQ</Th><Th>مدة الاتصال</Th></tr></thead>
+            <thead><tr><Th>الجهاز</Th><Th>MAC</Th><Th>IP</Th><Th>قوة الإشارة</Th><Th>Noise (dBm)</Th><Th>المسافة</Th><Th>TX</Th><Th>RX</Th><Th>CCQ</Th><Th>مدة الاتصال</Th></tr></thead>
             <tbody>{main.stations.map((station, index) => (
               <tr key={station.mac.value ?? `row-${index}`}>
                 <Td>{cell(station.name)}</Td>
                 <Td><span dir="ltr">{cell(station.mac)}</span></Td>
                 <Td><span dir="ltr">{cell(station.ip)}</span></Td>
-                <Td>{cell(station.signalDbm)}</Td>
+                <Td>{signalCell(station.signalDbm)}</Td>
                 <Td>{cell(station.noiseDbm)}</Td>
                 <Td>{cell(station.distance)}</Td>
                 <Td>{cell(station.tx)}</Td>

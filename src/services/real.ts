@@ -22,6 +22,8 @@ export interface AirOsSnapshot {
   firmware: string;
   status: Record<string, unknown>;
   publicInfo: Record<string, unknown>;
+  /** Stations read from the optional /sta.cgi endpoint (may be empty). */
+  extraStations?: unknown[];
   readAt: string;
   /** Non-fatal problems (for example an optional endpoint that this firmware does not have). */
   warnings?: string[];
@@ -367,27 +369,57 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     throw rejected ?? meaningful ?? new AirOsError('نمط المصادقة في هذا الجهاز غير مدعوم: لا /api/auth ولا /login.cgi. أرسل إصدار airOS الظاهر في واجهة الجهاز.');
   };
 
+  // airOS 5/6 has no /api/info/public (it answers 404). Once we know that, stop asking on every refresh.
+  let publicInfoUnsupported = false;
   const fetchPublicInfo = async (warnings: string[]): Promise<Record<string, unknown>> => {
+    if (publicInfoUnsupported || flavor === 'v6') return {};
     try { return await getJson('/api/info/public'); }
     catch (error) {
-      // Optional endpoint: airOS 5/6 does not have it, and it must never block the connection.
+      // Optional endpoint: it must never block the connection.
       const detail = error instanceof Error ? error.message : String(error);
+      // 404 / non-JSON page = this firmware simply does not have the endpoint: not a problem worth a warning.
+      if (/HTTP 404|HTTP 501|ليس JSON|لا يدعم هذا الإصدار/.test(detail)) { publicInfoUnsupported = true; return {}; }
       warnings.push(`تعذّرت قراءة /api/info/public (اختياري): ${detail}`);
       return {};
     }
   };
 
-  const buildSnapshot = (status: Record<string, unknown>, publicInfo: Record<string, unknown>, warnings: string[], previous?: { model: string; firmware: string }): AirOsSnapshot => {
+  /** Optional supplement: /sta.cgi lists associated stations (with IP and signal) on airOS 5/6/8.x. GET only. */
+  let staUnsupported = false;
+  const fetchStations = async (): Promise<unknown[]> => {
+    if (staUnsupported) return [];
+    try {
+      let raw = await send(cacheBuster('/sta.cgi'));
+      if (raw.status === 304) raw = await send(cacheBuster('/sta.cgi'));
+      if (raw.status === 404 || raw.status === 501) { staUnsupported = true; return []; }
+      if (raw.status < 200 || raw.status >= 300) return [];
+      const parsed = JSON.parse(raw.text) as unknown;
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        for (const key of ['sta', 'stations']) if (Array.isArray(obj[key])) return obj[key] as unknown[];
+        const wireless = obj.wireless as Record<string, unknown> | undefined;
+        if (wireless && Array.isArray(wireless.sta)) return wireless.sta as unknown[];
+      }
+      return [];
+    } catch (error) {
+      if (error instanceof SyntaxError) { staUnsupported = true; return []; } // not JSON: this firmware has no such endpoint
+      return [];                                                              // optional: never blocks the connection
+    }
+  };
+
+  const buildSnapshot = (status: Record<string, unknown>, publicInfo: Record<string, unknown>, extraStations: unknown[], warnings: string[], previous?: { model: string; firmware: string }): AirOsSnapshot => {
     const model = pick([status, publicInfo], MODEL_PATTERNS) || previous?.model || 'لم يحدده الجهاز';
     const firmware = pick([status, publicInfo], FIRMWARE_PATTERNS) || previous?.firmware || 'غير متاح';
-    return { model, family: detectFamily(model, publicInfo, status), firmware, status, publicInfo, readAt: new Date().toISOString(), warnings };
+    return { model, family: detectFamily(model, publicInfo, status), firmware, status, publicInfo, extraStations, readAt: new Date().toISOString(), warnings };
   };
 
   try {
     const status = await establish();
     const warnings: string[] = [];
     const publicInfo = await fetchPublicInfo(warnings);
-    const snapshot = buildSnapshot(status, publicInfo, warnings);
+    const extraStations = await fetchStations();
+    const snapshot = buildSnapshot(status, publicInfo, extraStations, warnings);
     return {
       ip: input.ip, protocol: input.protocol, port, flavor: flavor as AirOsFlavor,
       family: snapshot.family, model: snapshot.model, firmware: snapshot.firmware, initialSnapshot: snapshot,
@@ -401,7 +433,8 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
           }
           const nextWarnings: string[] = [];
           const nextPublicInfo = await fetchPublicInfo(nextWarnings);
-          return buildSnapshot(nextStatus, nextPublicInfo, nextWarnings, { model: snapshot.model, firmware: snapshot.firmware });
+          const nextStations = await fetchStations();
+          return buildSnapshot(nextStatus, nextPublicInfo, nextStations, nextWarnings, { model: snapshot.model, firmware: snapshot.firmware });
         } catch (error) { throw errorForNetwork(error, input.protocol); }
       },
     };
