@@ -1,6 +1,8 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
 export type DeviceProtocol = 'https' | 'http';
+/** v8 = airOS 8.x (JSON /api/auth + X-CSRF-ID). v6 = airOS 5/6 (multipart /login.cgi). */
+export type AirOsFlavor = 'v8' | 'v6';
 export interface ConnectInput {
   ip: string;
   username: string;
@@ -21,6 +23,8 @@ export interface AirOsSnapshot {
   status: Record<string, unknown>;
   publicInfo: Record<string, unknown>;
   readAt: string;
+  /** Non-fatal problems (for example an optional endpoint that this firmware does not have). */
+  warnings?: string[];
 }
 export interface RealConnection {
   ip: string;
@@ -29,15 +33,43 @@ export interface RealConnection {
   family: AirOsSnapshot['family'];
   model: string;
   firmware: string;
+  flavor: AirOsFlavor;
   initialSnapshot: AirOsSnapshot;
   readStatus: () => Promise<AirOsSnapshot>;
 }
-interface NativeResponse { data: unknown; status: number; headers: Record<string, string>; }
+
+interface NativeResponse {
+  data: unknown;
+  status: number;
+  headers?: Record<string, string>;
+  /** One entry per Set-Cookie header (never merged), provided by AirOsHttpPlugin. */
+  setCookies?: string[];
+}
 interface AirOsNativePlugin {
   probeCertificate(options: { url: string }): Promise<CertificateInfo>;
   request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string }): Promise<NativeResponse>;
 }
 const AirOsHttp = registerPlugin<AirOsNativePlugin>('AirOsHttp');
+
+/* ───────────────────────── errors ───────────────────────── */
+
+/** An error whose message is already user-facing (Arabic) and must not be re-classified. */
+class AirOsError extends Error {
+  constructor(message: string) { super(message); this.name = 'AirOsError'; }
+}
+/**
+ * The device rejected the username/password. `definitive` is false only when the answer is ambiguous
+ * (a bare 401/403 from /api/auth can also come from firmware that has no such endpoint).
+ */
+class AuthRejected extends AirOsError {
+  constructor(message: string, readonly definitive = true) { super(message); this.name = 'AuthRejected'; }
+}
+/** The session cookie / CSRF token is missing or no longer accepted. */
+class SessionExpired extends AirOsError {}
+/** This firmware does not implement the endpoint used by the attempted login style. */
+class FlavorUnsupported extends AirOsError {}
+
+/* ───────────────────────── helpers ───────────────────────── */
 
 function isPrivateIPv4(value: string): boolean {
   const parts = value.trim().split('.');
@@ -63,28 +95,83 @@ function flattenValues(value: unknown, path = ''): Array<[string, string]> {
 function findValue(data: Record<string, unknown>, keyPattern: RegExp): string {
   return flattenValues(data).find(([key, value]) => keyPattern.test(key) && value.trim() !== '')?.[1] ?? '';
 }
-function detectFamily(model: string, details: Record<string, unknown>): AirOsSnapshot['family'] {
-  const text = `${model} ${flattenValues(details).map(([, value]) => value).join(' ')}`.toLowerCase();
-  if (/nanostation\s*m\s*2|\bm2\b|airgrid\s*m2|rocket\s*m2|bullet\s*m2/.test(text)) return 'M2';
-  if (/nanostation\s*m\s*5|\bm5\b|airgrid\s*m5|rocket\s*m5|bullet\s*m5|nanobridge\s*m5/.test(text)) return 'M5';
-  return 'غير معروف';
+function pick(sources: Array<Record<string, unknown>>, patterns: RegExp[]): string {
+  for (const pattern of patterns) {
+    for (const source of sources) {
+      const found = findValue(source, pattern);
+      if (found) return found;
+    }
+  }
+  return '';
 }
+function headerValue(headers: Record<string, string> | undefined, name: string): string {
+  return Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
+}
+
+// airOS reports the model as host.devmodel and the firmware as host.fwversion in status.cgi.
+const MODEL_PATTERNS = [/(^|\.)host\.devmodel$/i, /(^|\.)(devmodel|boardname|board|devicemodel|model|product)$/i];
+const FIRMWARE_PATTERNS = [/(^|\.)host\.fwversion$/i, /(^|\.)(fwversion|firmware|version|build)$/i];
+
+// Matches "NanoStation M5", "NSM5", "LocoM2", "Rocket M5", "Bullet M2HP", "M5" …
+const FAMILY_PATTERN = /(?:\b(?:ns|lm|loco|lc|nb|pbe|rocket|bullet|airgrid|ag|nanostation|nanobridge|powerbeam|picostation)\s*m\s*|\bm)([25])(?:hp)?\b/;
+function familyFromText(text: string): AirOsSnapshot['family'] | null {
+  const match = FAMILY_PATTERN.exec(text.toLowerCase());
+  if (!match) return null;
+  return match[1] === '2' ? 'M2' : 'M5';
+}
+function detectFamily(model: string, details: Record<string, unknown>, status: Record<string, unknown>): AirOsSnapshot['family'] {
+  const fromModel = familyFromText(model);
+  if (fromModel) return fromModel;
+  const detailText = flattenValues(details).map(([, value]) => value).join(' ');
+  const statusHostText = flattenValues(status).filter(([key]) => key.startsWith('host.')).map(([, value]) => value).join(' ');
+  return familyFromText(detailText) ?? familyFromText(statusHostText) ?? 'غير معروف';
+}
+
+/* ───────────────────────── cookies ───────────────────────── */
+
+/** Keeps every cookie by name; a later Set-Cookie only replaces the cookie it names. */
+class CookieJar {
+  private cookies = new Map<string, string>();
+  set(name: string, value: string) { this.cookies.set(name, value); }
+  clear() { this.cookies.clear(); }
+  has(): boolean { return this.cookies.size > 0; }
+  names(): string[] { return [...this.cookies.keys()]; }
+  header(): string { return [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '); }
+  store(setCookies: string[]) {
+    for (const line of setCookies) {
+      const [pair, ...attributes] = line.split(';').map((part) => part.trim());
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      const maxAge = attributes.map((attribute) => /^max-age=(-?\d+)$/i.exec(attribute)?.[1]).find((match) => match !== undefined);
+      const expiresAt = attributes.find((attribute) => /^expires=/i.test(attribute));
+      const expired = (maxAge !== undefined && Number(maxAge) <= 0)
+        || (expiresAt !== undefined && Date.parse(expiresAt.slice(expiresAt.indexOf('=') + 1)) < Date.now());
+      if (expired || value === '') this.cookies.delete(name);
+      else this.cookies.set(name, value);
+    }
+  }
+}
+// Fallback for a plugin build that only returns the merged "set-cookie" header.
+function splitSetCookie(raw: string): string[] {
+  return raw ? raw.split(/,\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/).filter(Boolean) : [];
+}
+
+/* ───────────────────────── user-facing network errors ───────────────────────── */
+
 function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
+  if (error instanceof AirOsError) return error;
   const raw = error instanceof Error ? error.message : String(error);
   const requestContext = raw.match(/\[(?:GET|POST) ([^\]]+)\]/i)?.[1];
-  if (/HTTP 304/i.test(raw)) {
-    const route = requestContext ? ` على المسار ${requestContext}` : '';
-    return new Error(`رد الجهاز بالرمز 304 Not Modified${route}. هذا ليس تحويلًا مثل 302؛ لا توجد بيانات جديدة في الرد. إذا تكرر بعد تعطيل التخزين المؤقت، أرسل هذه الرسالة كاملة.`);
-  }
-  if (/HTTP 302/i.test(raw)) return new Error('العلبة أعادت توجيه الطلب (HTTP 302). غالبًا تفرض HTTPS؛ اختر HTTPS والمنفذ 443 من إعدادات الاتصال.');
-  if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة بين الفحص ومحاولة الدخول. أعد المحاولة؛ لم تُرسل بيانات الدخول عبر الشهادة الجديدة.');
+  if (/certificate changed after approval/i.test(raw)) return new Error('تغيّرت شهادة العلبة بعد الموافقة عليها. لم تُرسل بيانات الدخول. تحقق من الجهاز ثم أعد تأكيد الشهادة.');
   if (/SSLHandshakeException|CertPathValidatorException|certificate|trust anchor|SSLHandshake/i.test(raw)) {
-    return new Error(`تعذر إكمال مصافحة HTTPS مع شهادة العلبة. التطبيق يتعامل مع التحذير تلقائيًا ولا يحتاج موافقة يدوية. التفاصيل التقنية: ${raw}`);
+    return new Error(`تعذر إكمال مصافحة HTTPS مع العلبة. التفاصيل التقنية: ${raw}`);
   }
   if (/ConnectException|ECONNREFUSED|Connection refused/i.test(raw)) return new Error(`تم الوصول إلى الشبكة لكن المنفذ ${protocol === 'https' ? '443/HTTPS' : '80/HTTP'} يرفض الاتصال. تحقق من منفذ الإدارة والبروتوكول.`);
   if (/SocketTimeoutException|timeout|timed out/i.test(raw)) {
-    const stage = requestContext ? ` أثناء طلب ${requestContext}` : ' أثناء فحص شهادة HTTPS قبل تسجيل الدخول';
-    return new Error(`انتهت المهلة${stage}. المنفذ 443 يرد على فحص TCP، لكن طلب التطبيق لم يكتمل. أرسل هذه الرسالة كاملة للتشخيص.`);
+    const stage = requestContext ? ` أثناء طلب ${requestContext}` : '';
+    return new Error(`انتهت المهلة${stage}. العلبة لم ترد في الوقت المحدد؛ تحقق من الإشارة ومن أن واجهة الإدارة لا تنشغل بمستخدم آخر.`);
   }
   if (/UnknownHostException|unable to resolve/i.test(raw)) return new Error('تعذر العثور على عنوان الجهاز. راجع عنوان IP.');
   if (/failed to fetch|network|cleartext/i.test(raw)) return new Error(protocol === 'https'
@@ -92,98 +179,220 @@ function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
     : 'تعذر إكمال اتصال HTTP. تحقق من الشبكة ومنفذ الإدارة.');
   return new Error(raw || 'تعذر الاتصال بالجهاز.');
 }
-function parseSetCookie(headers: Record<string, string>): string {
-  const raw = Object.entries(headers).find(([key]) => key.toLowerCase() === 'set-cookie')?.[1] ?? '';
-  return raw.split(/,\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/).map((part) => part.split(';', 1)[0].trim()).filter(Boolean).join('; ');
-}
-function parseJsonPayload(data: unknown): Record<string, unknown> {
-  let parsed = data;
-  if (typeof data === 'string') {
-    try { parsed = JSON.parse(data); }
-    catch { throw new Error('استجاب الجهاز بصفحة HTML بدل بيانات الحالة. قد يكون إصدار airOS قديمًا أو لم تكتمل المصادقة.'); }
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('صيغة استجابة airOS غير مدعومة.');
-  const result = parsed as Record<string, unknown>;
-  const rc = findValue(result, /(^|\.)rc$/i).toLowerCase();
-  if (rc && !['ok', 'success', '0'].includes(rc)) throw new Error('رفض الجهاز الطلب. تحقق من بيانات الدخول أو صلاحيات الحساب.');
-  return result;
-}
+
+/* ───────────────────────── certificate probe ───────────────────────── */
 
 export async function probeDeviceCertificate(input: ConnectInput): Promise<CertificateInfo> {
   const port = validateInput(input);
   if (input.protocol !== 'https') throw new Error('فحص الشهادة متاح عند اختيار HTTPS فقط.');
   try {
-    // This request reads only the certificate and sends no username or password.
+    // TLS handshake only: no HTTP request is sent and no credentials leave the app.
     return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/` });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw errorForNetwork(new Error(`[GET / certificate-probe] ${detail}`), 'https');
+    throw errorForNetwork(new Error(`[GET / TLS-handshake] ${detail}`), 'https');
   }
 }
+
+/* ───────────────────────── connection ───────────────────────── */
+
+interface RawResponse { status: number; headers: Record<string, string>; text: string; location: string; }
+interface SendOptions {
+  method?: 'GET' | 'POST';
+  body?: string;
+  contentType?: string;
+  /** true (default): XHR-style JSON request. false: browser navigation / form post. */
+  ajax?: boolean;
+  referer?: string;
+}
+
+const LOGIN_FORM = /<input[^>]+name\s*=\s*["']?password/i;
+const HTML_PAGE = /<\s*(?:!doctype|html|form|body)\b/i;
 
 export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<RealConnection> {
   const port = validateInput(input);
   if (input.protocol === 'https' && !/^[A-Fa-f0-9]{64}$/.test(tlsPin)) throw new Error('يلزم تأكيد شهادة HTTPS الخاصة بالعلبة قبل تسجيل الدخول.');
   const baseUrl = `${input.protocol}://${input.ip}:${port}`;
-  let sessionCookie = '';
-  const request = async (path: string, method: 'GET' | 'POST' = 'GET', body?: string, contentType = 'application/json'): Promise<Record<string, unknown>> => {
+  const username = input.username.trim();
+  const jar = new CookieJar();
+  let csrfId = '';
+  let flavor = null as AirOsFlavor | null; // assigned from closures, so keep the declared union
+  const cacheBuster = (path: string) => `${path}${path.includes('?') ? '&' : '?'}_=${Date.now()}`;
+
+  /** One HTTP exchange. Never throws for an HTTP status; throws only for transport failures. */
+  const send = async (path: string, options: SendOptions = {}): Promise<RawResponse> => {
+    const method = options.method ?? 'GET';
+    const ajax = options.ajax ?? true;
     const headers: Record<string, string> = {
-      Accept: 'application/json',
+      Accept: ajax ? 'application/json, text/javascript, */*; q=0.01' : 'text/html,application/xhtml+xml,*/*;q=0.8',
       'Cache-Control': 'no-cache, no-store',
       Pragma: 'no-cache',
+      Referer: options.referer ?? `${baseUrl}/index.cgi`,
     };
-    if (body !== undefined) headers['Content-Type'] = contentType;
-    if (sessionCookie) headers.Cookie = sessionCookie;
+    if (ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
+    if (method === 'POST') headers.Origin = baseUrl;
+    if (options.body !== undefined) headers['Content-Type'] = options.contentType ?? 'application/json';
+    if (jar.has()) headers.Cookie = jar.header();
+    if (csrfId) headers['X-CSRF-ID'] = csrfId;
     let response: NativeResponse;
     try {
       response = await AirOsHttp.request({
-        url: `${baseUrl}${path}`, method, headers, data: body,
+        url: `${baseUrl}${path}`, method, headers, data: options.body,
         tlsPin: input.protocol === 'https' ? tlsPin : undefined,
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`[${method} ${path}] ${detail}`);
+      throw new Error(`[${method} ${path.split('?')[0]}] ${detail}`);
     }
-    const refreshedCookie = parseSetCookie(response.headers ?? {});
-    if (refreshedCookie) sessionCookie = refreshedCookie;
-    if (response.status === 401 || response.status === 403) throw new Error('رفض الجهاز تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور.');
-    if (response.status === 302) throw new Error(`[${method} ${path}] HTTP 302 redirect`);
-    if (response.status === 304) throw new Error(`[${method} ${path}] HTTP 304 Not Modified`);
-    if (response.status < 200 || response.status >= 300) throw new Error(`[${method} ${path}] رد الجهاز برمز HTTP ${response.status}.`);
-    return parseJsonPayload(response.data);
+    jar.store(response.setCookies ?? splitSetCookie(headerValue(response.headers, 'set-cookie')));
+    const nextCsrf = headerValue(response.headers, 'x-csrf-id');
+    if (nextCsrf) csrfId = nextCsrf;
+    const text = typeof response.data === 'string' ? response.data : response.data == null ? '' : JSON.stringify(response.data);
+    return { status: response.status, headers: response.headers ?? {}, text, location: headerValue(response.headers, 'location') };
   };
-  const authenticate = async () => {
-    let login: Record<string, unknown>;
-    try {
-      login = await request('/api/auth', 'POST', JSON.stringify({ username: input.username.trim(), password: input.password }));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/HTTP (400|405|415)/.test(message)) throw error;
-      login = await request('/api/auth', 'POST', new URLSearchParams({ username: input.username.trim(), password: input.password }).toString(), 'application/x-www-form-urlencoded; charset=UTF-8');
+
+  const describe304 = (path: string, raw: RawResponse): string => {
+    const parts = [
+      `ETag=${headerValue(raw.headers, 'etag') || '—'}`,
+      `Last-Modified=${headerValue(raw.headers, 'last-modified') || '—'}`,
+      `Server=${headerValue(raw.headers, 'server') || '—'}`,
+      `الكوكيز المرسلة=${jar.names().join(',') || 'لا شيء'}`,
+      `X-CSRF-ID=${csrfId ? 'موجود' : 'غير موجود'}`,
+    ];
+    return `رد الجهاز بالرمز 304 Not Modified على المسار ${path.split('?')[0]} حتى بعد إعادة المحاولة بمعامل منع التخزين المؤقت. `
+      + `هذا ليس تحويلًا (302)؛ التطبيق لا يرسل أي ترويسة شرطية، فالرد صادر من الجهاز نفسه. تفاصيل التشخيص: ${parts.join(' | ')}`;
+  };
+
+  /** GET → parsed JSON object. Retries once on 304, classifies session loss. */
+  const getJson = async (path: string): Promise<Record<string, unknown>> => {
+    let raw = await send(cacheBuster(path));
+    if (raw.status === 304) raw = await send(cacheBuster(path));
+    if (raw.status === 304) throw new AirOsError(describe304(path, raw));
+    const route = path.split('?')[0];
+    if (raw.status === 401 || raw.status === 403) throw new SessionExpired(`رفض الجهاز الطلب ${route} (HTTP ${raw.status}). الجلسة غير مقبولة أو الحساب بلا صلاحية.`);
+    if (raw.status >= 300 && raw.status < 400) {
+      if (/login|auth/i.test(raw.location) || raw.location === '') throw new SessionExpired(`أعاد الجهاز توجيه ${route} إلى صفحة الدخول؛ الجلسة غير مؤسسة (HTTP ${raw.status}).`);
+      throw new AirOsError(`أعاد الجهاز توجيه ${route} إلى ${raw.location} (HTTP ${raw.status}). إن كان العنوان يبدأ بـ https فاختر HTTPS والمنفذ 443.`);
     }
-    const authError = findValue(login, /(^|\.)(error|message)$/i);
-    if (authError && /invalid|incorrect|failed|denied|خطأ/i.test(authError)) throw new Error('اسم المستخدم أو كلمة المرور غير صحيحين.');
+    if (raw.status < 200 || raw.status >= 300) throw new AirOsError(`رد الجهاز على ${route} برمز HTTP ${raw.status}.`);
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw.text); }
+    catch {
+      if (LOGIN_FORM.test(raw.text)) throw new SessionExpired(`أعاد الجهاز صفحة الدخول بدل بيانات ${route}؛ الجلسة غير مؤسسة.`);
+      throw new AirOsError(`استجاب الجهاز على ${route} بمحتوى ليس JSON${HTML_PAGE.test(raw.text) ? ' (صفحة HTML)' : ''}. قد لا يدعم هذا الإصدار من airOS هذا المسار.`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new AirOsError(`صيغة استجابة ${route} غير مدعومة.`);
+    return parsed as Record<string, unknown>;
   };
+
+  /* ── airOS 8.x: POST /api/auth ── */
+  const loginV8 = async () => {
+    const credentials = { username, password: input.password };
+    const jsonLogin = () => send('/api/auth', { method: 'POST', body: JSON.stringify(credentials), contentType: 'application/json', referer: `${baseUrl}/` });
+    let raw = await jsonLogin();
+    if ([400, 405, 415].includes(raw.status)) {
+      raw = await send('/api/auth', {
+        method: 'POST', body: new URLSearchParams(credentials).toString(),
+        contentType: 'application/x-www-form-urlencoded; charset=UTF-8', referer: `${baseUrl}/`,
+      });
+    }
+    if (raw.status === 404 || raw.status === 501) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /api/auth (غالبًا airOS 5/6).');
+    if (raw.status >= 300 && raw.status < 400 && /login\.cgi/i.test(raw.location)) throw new FlavorUnsupported('وجّه الجهاز /api/auth إلى login.cgi (airOS 5/6).');
+    if (raw.status === 401 || raw.status === 403) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين، أو أن الحساب غير مسموح له بالدخول.', false);
+    if (raw.status < 200 || raw.status >= 400) throw new AirOsError(`رد الجهاز على /api/auth برمز HTTP ${raw.status}.`);
+    if (HTML_PAGE.test(raw.text)) throw new FlavorUnsupported('رد /api/auth بصفحة HTML وليس JSON (airOS 5/6).');
+    if (raw.text.trim()) {
+      try {
+        const body = JSON.parse(raw.text) as Record<string, unknown>;
+        const authError = findValue(body, /(^|\.)(error|message)$/i);
+        if (authError && /invalid|incorrect|failed|denied|خطأ/i.test(authError)) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين.');
+      } catch (error) { if (error instanceof AuthRejected) throw error; /* non-JSON body: judged by the status fetch */ }
+    }
+  };
+
+  /* ── airOS 5/6: multipart POST /login.cgi ── */
+  const loginV6 = async () => {
+    const pre = await send('/login.cgi', { ajax: false, referer: `${baseUrl}/` });
+    if (pre.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
+    const boundary = `----NanoLink${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
+    const part = (name: string, value: string) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+    const body = part('uri', '/index.cgi') + part('username', username) + part('password', input.password) + `--${boundary}--\r\n`;
+    const raw = await send('/login.cgi', {
+      method: 'POST', body, contentType: `multipart/form-data; boundary=${boundary}`,
+      ajax: false, referer: `${baseUrl}/login.cgi`,
+    });
+    if (raw.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
+    if (raw.status === 401 || raw.status === 403) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين.');
+    if (raw.status >= 300 && raw.status < 400) {
+      if (/login\.cgi/i.test(raw.location)) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين (أعاد الجهاز صفحة الدخول).');
+    } else if (raw.status === 200) {
+      if (LOGIN_FORM.test(raw.text)) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين (أعاد الجهاز نموذج الدخول).');
+    } else {
+      throw new AirOsError(`رد الجهاز على /login.cgi برمز HTTP ${raw.status}.`);
+    }
+    // The web UI opens index.cgi right after logging in; this activates the session on some builds.
+    await send('/index.cgi', { ajax: false, referer: `${baseUrl}/login.cgi` });
+  };
+
+  /** Logs in (trying the known style, else v8 then v6) and returns the first valid status.cgi. */
+  const establish = async (): Promise<Record<string, unknown>> => {
+    const order: AirOsFlavor[] = flavor ? [flavor] : ['v8', 'v6'];
+    const failures: AirOsError[] = [];
+    for (const candidate of order) {
+      jar.clear();
+      csrfId = '';
+      jar.set('ok', '1'); // the airOS login page sets this "cookies enabled" marker from JavaScript
+      try {
+        if (candidate === 'v8') await loginV8(); else await loginV6();
+        const status = await getJson('/status.cgi');
+        flavor = candidate;
+        return status;
+      } catch (error) {
+        if (!(error instanceof AirOsError)) throw error;                         // transport failure: stop at once
+        if (error instanceof AuthRejected && error.definitive) throw error;      // wrong password: no second login style
+        failures.push(error);
+      }
+    }
+    const rejected = failures.find((failure) => failure instanceof AuthRejected);
+    const meaningful = failures.find((failure) => !(failure instanceof FlavorUnsupported));
+    throw rejected ?? meaningful ?? new AirOsError('نمط المصادقة في هذا الجهاز غير مدعوم: لا /api/auth ولا /login.cgi. أرسل إصدار airOS الظاهر في واجهة الجهاز.');
+  };
+
+  const fetchPublicInfo = async (warnings: string[]): Promise<Record<string, unknown>> => {
+    try { return await getJson('/api/info/public'); }
+    catch (error) {
+      // Optional endpoint: airOS 5/6 does not have it, and it must never block the connection.
+      const detail = error instanceof Error ? error.message : String(error);
+      warnings.push(`تعذّرت قراءة /api/info/public (اختياري): ${detail}`);
+      return {};
+    }
+  };
+
+  const buildSnapshot = (status: Record<string, unknown>, publicInfo: Record<string, unknown>, warnings: string[], previous?: { model: string; firmware: string }): AirOsSnapshot => {
+    const model = pick([status, publicInfo], MODEL_PATTERNS) || previous?.model || 'لم يحدده الجهاز';
+    const firmware = pick([status, publicInfo], FIRMWARE_PATTERNS) || previous?.firmware || 'غير متاح';
+    return { model, family: detectFamily(model, publicInfo, status), firmware, status, publicInfo, readAt: new Date().toISOString(), warnings };
+  };
+
   try {
-    await authenticate();
-    const [publicInfo, status] = await Promise.all([request('/api/info/public'), request('/status.cgi')]);
-    const model = findValue(publicInfo, /(^|\.)(board|boardname|model|devicemodel|product)$/i)
-      || findValue(status, /(^|\.)(board|boardname|model|devicemodel|product)$/i) || 'لم يحدده الجهاز';
-    const firmware = findValue(publicInfo, /(^|\.)(firmware|version|fwversion|build)$/i)
-      || findValue(status, /(^|\.)(firmware|version|fwversion|build)$/i) || 'غير متاح';
-    const family = detectFamily(model, publicInfo);
-    const snapshot: AirOsSnapshot = { model, family, firmware, status, publicInfo, readAt: new Date().toISOString() };
+    const status = await establish();
+    const warnings: string[] = [];
+    const publicInfo = await fetchPublicInfo(warnings);
+    const snapshot = buildSnapshot(status, publicInfo, warnings);
     return {
-      ip: input.ip, protocol: input.protocol, port, family, model, firmware, initialSnapshot: snapshot,
+      ip: input.ip, protocol: input.protocol, port, flavor: flavor as AirOsFlavor,
+      family: snapshot.family, model: snapshot.model, firmware: snapshot.firmware, initialSnapshot: snapshot,
       readStatus: async () => {
         try {
-          await authenticate();
-          const [nextPublicInfo, nextStatus] = await Promise.all([request('/api/info/public'), request('/status.cgi')]);
-          const nextModel = findValue(nextPublicInfo, /(^|\.)(board|boardname|model|devicemodel|product)$/i)
-            || findValue(nextStatus, /(^|\.)(board|boardname|model|devicemodel|product)$/i) || model;
-          const nextFirmware = findValue(nextPublicInfo, /(^|\.)(firmware|version|fwversion|build)$/i)
-            || findValue(nextStatus, /(^|\.)(firmware|version|fwversion|build)$/i) || firmware;
-          return { model: nextModel, family: detectFamily(nextModel, nextPublicInfo), firmware: nextFirmware, publicInfo: nextPublicInfo, status: nextStatus, readAt: new Date().toISOString() };
+          let nextStatus: Record<string, unknown>;
+          try { nextStatus = await getJson('/status.cgi'); }
+          catch (error) {
+            if (!(error instanceof SessionExpired)) throw error;
+            nextStatus = await establish(); // log in again only when the device dropped the session
+          }
+          const nextWarnings: string[] = [];
+          const nextPublicInfo = await fetchPublicInfo(nextWarnings);
+          return buildSnapshot(nextStatus, nextPublicInfo, nextWarnings, { model: snapshot.model, firmware: snapshot.firmware });
         } catch (error) { throw errorForNetwork(error, input.protocol); }
       },
     };

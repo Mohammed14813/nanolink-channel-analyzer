@@ -80,6 +80,7 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
             <span>الموديل المكتشف: <b>{snapshot.model || connection.model}</b></span>
             <span>العائلة: <b>{snapshot.family || connection.family}</b></span>
             <span>إصدار النظام: <b>{snapshot.firmware || connection.firmware}</b></span>
+            <span>نمط المصادقة: <b>{connection.flavor === 'v8' ? 'airOS 8 (API)' : 'airOS 5/6 (login.cgi)'}</b></span>
           </div>
           <div className="text-xs text-emerald-300">تم اجتياز تسجيل الدخول وقراءة بيانات مباشرة من الجهاز.</div>
           <div className="text-xs text-slate-400">آخر تحديث: {new Date(snapshot.readAt).toLocaleString('ar')}</div>
@@ -94,6 +95,7 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
             <Btn kind="red" disabled>فحص القنوات مع فصل مؤقت — غير مفعّل بعد</Btn>
           </Card>
         </section>
+        {!!snapshot.warnings?.length && <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">{snapshot.warnings.map((warning) => <p key={warning} dir="auto">{warning}</p>)}</div>}
         {error && <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{error}</div>}
         <Card>
           <div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-bold">البيانات التي قرأها التطبيق</h2><button className="text-xs text-blue-300 underline" onClick={() => setShowRaw((value) => !value)}>{showRaw ? 'إخفاء الاستجابة الأصلية' : 'عرض الاستجابة الأصلية للتشخيص'}</button></div>
