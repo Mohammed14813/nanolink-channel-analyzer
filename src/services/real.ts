@@ -296,6 +296,10 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     return parsed as Record<string, unknown>;
   };
 
+  /** Compact technical trace appended to ambiguous login failures so the real cause is visible. */
+  const trace = (label: string, raw: RawResponse) =>
+    `[${label}: HTTP ${raw.status}${raw.location ? `، Location=${raw.location}` : ''}، كوكيز=${jar.names().join(',') || 'لا شيء'}${LOGIN_FORM.test(raw.text) ? '، عاد نموذج الدخول' : ''}]`;
+
   /* ── airOS 8.x: POST /api/auth ── */
   const loginV8 = async () => {
     const credentials = { username, password: input.password };
@@ -309,7 +313,7 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     }
     if (raw.status === 404 || raw.status === 501) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /api/auth (غالبًا airOS 5/6).');
     if (raw.status >= 300 && raw.status < 400 && /login\.cgi/i.test(raw.location)) throw new FlavorUnsupported('وجّه الجهاز /api/auth إلى login.cgi (airOS 5/6).');
-    if (raw.status === 401 || raw.status === 403) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين، أو أن الحساب غير مسموح له بالدخول.', false);
+    if (raw.status === 401 || raw.status === 403) throw new AuthRejected(`رفض الجهاز الدخول عبر /api/auth ${trace('v8', raw)}.`, false);
     if (raw.status < 200 || raw.status >= 400) throw new AirOsError(`رد الجهاز على /api/auth برمز HTTP ${raw.status}.`);
     if (HTML_PAGE.test(raw.text)) throw new FlavorUnsupported('رد /api/auth بصفحة HTML وليس JSON (airOS 5/6).');
     if (raw.text.trim()) {
@@ -333,11 +337,22 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       ajax: false, referer: `${baseUrl}/login.cgi`,
     });
     if (raw.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
-    if (raw.status === 401 || raw.status === 403) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين.');
+    // Only an explicit error marker proves a wrong password; a bare bounce back to the login page is ambiguous
+    // (rate limit, session limit, missing cookie), so it is reported with a trace instead of blaming the password.
+    const explicitBad = /errmsg|invalid|incorrect|wrong|failed/i.test(raw.location) || /invalid\s+(?:credentials|user|password)|incorrect|wrong\s+(?:user|password)/i.test(raw.text);
+    if (raw.status === 401 || raw.status === 403) throw new AuthRejected(`رفض الجهاز الدخول ${trace('v6', raw)}.`, explicitBad);
     if (raw.status >= 300 && raw.status < 400) {
-      if (/login\.cgi/i.test(raw.location)) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين (أعاد الجهاز صفحة الدخول).');
+      if (/login\.cgi/i.test(raw.location)) {
+        throw new AuthRejected(explicitBad
+          ? 'اسم المستخدم أو كلمة المرور غير صحيحين.'
+          : `أعاد الجهاز صفحة الدخول بعد الإرسال دون تأكيد سبب واضح ${trace('v6', raw)}.`, explicitBad);
+      }
     } else if (raw.status === 200) {
-      if (LOGIN_FORM.test(raw.text)) throw new AuthRejected('اسم المستخدم أو كلمة المرور غير صحيحين (أعاد الجهاز نموذج الدخول).');
+      if (LOGIN_FORM.test(raw.text)) {
+        throw new AuthRejected(explicitBad
+          ? 'اسم المستخدم أو كلمة المرور غير صحيحين.'
+          : `أعاد الجهاز نموذج الدخول دون رسالة خطأ واضحة ${trace('v6', raw)}.`, explicitBad);
+      }
     } else {
       throw new AirOsError(`رد الجهاز على /login.cgi برمز HTTP ${raw.status}.`);
     }
@@ -366,7 +381,11 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     }
     const rejected = failures.find((failure) => failure instanceof AuthRejected);
     const meaningful = failures.find((failure) => !(failure instanceof FlavorUnsupported));
-    throw rejected ?? meaningful ?? new AirOsError('نمط المصادقة في هذا الجهاز غير مدعوم: لا /api/auth ولا /login.cgi. أرسل إصدار airOS الظاهر في واجهة الجهاز.');
+    if (rejected) {
+      const details = failures.map((failure) => failure.message).join(' ‖ ');
+      throw new AuthRejected(`تعذّر تسجيل الدخول. كلمة المرور خاطئة محتمل، لكن الجهاز لم يؤكد ذلك. قد يكون السبب حدًّا أقصى للجلسات أو حظرًا مؤقتًا بعد محاولات فاشلة؛ انتظر دقيقتين أو سجّل خروج من واجهة الجهاز ثم أعد المحاولة. التفاصيل: ${details}`, false);
+    }
+    throw meaningful ?? new AirOsError('نمط المصادقة في هذا الجهاز غير مدعوم: لا /api/auth ولا /login.cgi. أرسل إصدار airOS الظاهر في واجهة الجهاز.');
   };
 
   // airOS 5/6 has no /api/info/public (it answers 404). Once we know that, stop asking on every refresh.
