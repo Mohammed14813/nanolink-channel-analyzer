@@ -1,7 +1,12 @@
 import { useState } from 'react';
-import { Btn, Card } from '../components/ui';
-import StationsPanel from '../components/StationsPanel';
+import { Btn, Card, Scroll, Td, Th } from '../components/ui';
 import { AirOsSnapshot, RealConnection } from '../services/real';
+import { formatUptime, parseMain, redactForSharing, Sourced } from '../services/airosView';
+
+const NA = <span className="text-slate-500">غير متاح</span>;
+function cell<T extends string | number>(field: Sourced<T>, render: (value: T) => string = String) {
+  return field.value === null ? NA : <span title={`المصدر: ${field.source}`}>{render(field.value)}</span>;
+}
 
 const labels: Record<string, string> = {
   uptime: 'مدة التشغيل',
@@ -57,7 +62,16 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [showRaw, setShowRaw] = useState(false);
+  const [redact, setRedact] = useState(true);
+  const [copied, setCopied] = useState(false);
   const fields = readFields(snapshot.status);
+  const main = parseMain(snapshot.status);
+  const rawText = JSON.stringify(redact ? redactForSharing({ publicInfo: snapshot.publicInfo, status: snapshot.status }) : { publicInfo: snapshot.publicInfo, status: snapshot.status }, null, 2);
+
+  async function copyRaw() {
+    try { await navigator.clipboard.writeText(rawText); setCopied(true); window.setTimeout(() => setCopied(false), 2000); }
+    catch { setError('تعذّر النسخ تلقائيًا. حدّد النص في المربع وانسخه يدويًا.'); }
+  }
 
   async function safeScan() {
     if (busy) return;
@@ -86,9 +100,40 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
           <div className="text-xs text-emerald-300">تم اجتياز تسجيل الدخول وقراءة بيانات مباشرة من الجهاز.</div>
           <div className="text-xs text-slate-400">آخر تحديث: {new Date(snapshot.readAt).toLocaleString('ar')}</div>
         </Card>
+        <Card className="space-y-3">
+          <h2 className="font-bold">Wireless — التردد وعرض القناة</h2>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div className="rounded-lg bg-slate-900 p-3"><div className="text-xs text-slate-400">التردد الحالي</div><div className="mt-1 text-lg font-semibold" dir="ltr">{cell(main.frequencyMHz, (v) => `${v} MHz`)}</div></div>
+            <div className="rounded-lg bg-slate-900 p-3"><div className="text-xs text-slate-400">عرض القناة</div><div className="mt-1 text-lg font-semibold" dir="ltr">{cell(main.channelWidthMHz, (v) => `${v} MHz`)}</div></div>
+          </div>
+        </Card>
+        <Card className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-bold">Main — المحطات المرتبطة{main.stationsSource ? ` (${main.stations.length})` : ''}</h2>
+            {main.stationsSource && <span className="text-xs text-slate-400" dir="ltr">المصدر: {main.stationsSource}</span>}
+          </div>
+          {main.stations.length > 0 && <Scroll>
+            <thead><tr><Th>الجهاز</Th><Th>MAC</Th><Th>آخر IP</Th><Th>الإشارة (dBm)</Th><Th>Noise (dBm)</Th><Th>المسافة</Th><Th>TX</Th><Th>RX</Th><Th>CCQ</Th><Th>مدة الاتصال</Th></tr></thead>
+            <tbody>{main.stations.map((station, index) => (
+              <tr key={station.mac.value ?? `row-${index}`}>
+                <Td>{cell(station.name)}</Td>
+                <Td><span dir="ltr">{cell(station.mac)}</span></Td>
+                <Td><span dir="ltr">{cell(station.ip)}</span></Td>
+                <Td>{cell(station.signalDbm)}</Td>
+                <Td>{cell(station.noiseDbm)}</Td>
+                <Td>{cell(station.distance)}</Td>
+                <Td>{cell(station.tx)}</Td>
+                <Td>{cell(station.rx)}</Td>
+                <Td>{cell(station.ccq)}</Td>
+                <Td>{cell(station.uptimeSec, formatUptime)}</Td>
+              </tr>))}</tbody>
+          </Scroll>}
+          {main.notes.map((note) => <p key={note} className="text-xs text-amber-200">{note}</p>)}
+          <p className="text-xs text-slate-500">القيم تُعرض كما يعيدها الجهاز دون تحويل. وحدات المسافة وTX/RX وCCQ على هذا الإصدار لم تُؤكَّد بعد. مرّر المؤشر على أي قيمة لرؤية مسار الحقل الذي قُرئت منه.</p>
+        </Card>
         <section className="grid gap-4 md:grid-cols-2">
           <Card className="space-y-3">
-            <div><h2 className="font-bold">الفحص الآمن — دون فصل</h2><p className="mt-1 text-sm text-slate-300">يعيد قراءة الحالة الحالية من العلبة فقط. لا يغيّر القناة ولا الإعدادات.</p></div>
+            <div><h2 className="font-bold">الفحص الآمن — دون فصل</h2><p className="mt-1 text-sm text-slate-300">وضع قراءة فقط: يعيد قراءة الحالة الحالية من العلبة. لا يغيّر القناة ولا الإعدادات، ويرفض التطبيق برمجيًا أي POST بعد الدخول.</p></div>
             <Btn onClick={safeScan} disabled={busy}>{busy ? 'جارٍ قراءة الحالة...' : 'فحص آمن الآن'}</Btn>
           </Card>
           <Card className="space-y-3">
@@ -101,9 +146,12 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
         <Card>
           <div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-bold">البيانات التي قرأها التطبيق</h2><button className="text-xs text-blue-300 underline" onClick={() => setShowRaw((value) => !value)}>{showRaw ? 'إخفاء الاستجابة الأصلية' : 'عرض الاستجابة الأصلية للتشخيص'}</button></div>
           {fields.length ? <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{fields.map((field) => <div key={field.label} className="rounded-lg bg-slate-900 p-3"><div className="text-xs text-slate-400">{field.label}</div><div className="mt-1 break-all text-sm font-semibold" dir="auto">{field.value}</div></div>)}</div> : <p className="text-sm text-slate-400">لم يتوفر حقل حالة معروف بعد. يمكن فتح الاستجابة الأصلية للمساعدة في توافق إصدار airOS.</p>}
-          {showRaw && <pre dir="ltr" className="mt-3 max-h-96 overflow-auto rounded-lg bg-slate-950 p-3 text-xs text-slate-300">{JSON.stringify({ publicInfo: snapshot.publicInfo, status: snapshot.status }, null, 2)}</pre>}
+          {showRaw && <div className="mt-3 space-y-2">
+            <label className="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={redact} onChange={(event) => setRedact(event.target.checked)} />إخفاء MAC وعناوين IP والأسماء قبل النسخ أو المشاركة</label>
+            <textarea readOnly dir="ltr" value={rawText} className="h-72 w-full rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-300" />
+            <Btn kind="sec" onClick={copyRaw}>{copied ? 'تم النسخ' : 'نسخ JSON'}</Btn>
+          </div>}
         </Card>
-        <Card><StationsPanel snapshot={snapshot} connection={connection} /></Card>
         <p className="text-center text-xs text-slate-500">بيانات الدخول تبقى في ذاكرة التطبيق مؤقتًا لإبقاء جلسة الاتصال، وتُمحى عند قطع الاتصال أو إغلاق التطبيق.</p>
       </div>
     </main>
