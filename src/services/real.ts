@@ -129,6 +129,26 @@ function detectFamily(model: string, details: Record<string, unknown>, status: R
   return familyFromText(detailText) ?? familyFromText(statusHostText) ?? 'غير معروف';
 }
 
+
+/**
+ * airOS 5/6 status.cgi sometimes returns valid JSON wrapped in noise: a BOM, leaked header lines
+ * ("Content-Type: ..."), leading blank lines, or trailing text. Try strict parsing first, then fall back to
+ * the outermost {...} block. Still throws when no JSON object can be recovered.
+ */
+function parseLooseJson(text: string): unknown {
+  const cleaned = text.replace(/^\uFEFF/, '').trim();
+  try { return JSON.parse(cleaned); } catch { /* try to recover below */ }
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    const block = cleaned.slice(start, end + 1);
+    try { return JSON.parse(block); } catch { /* fall through */ }
+    // Some firmware emits trailing commas before } or ].
+    return JSON.parse(block.replace(/,\s*([}\]])/g, '$1'));
+  }
+  throw new SyntaxError('no JSON object');
+}
+
 /* ───────────────────────── cookies ───────────────────────── */
 
 /** Keeps every cookie by name; a later Set-Cookie only replaces the cookie it names. */
@@ -240,6 +260,12 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       Pragma: 'no-cache',
       Referer: options.referer ?? `${baseUrl}/index.cgi`,
     };
+    // Browser-like headers: python-airos needed these for airOS 6 (XM) status.cgi; the native default UA is not a browser.
+    headers['User-Agent'] = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+    headers['Accept-Language'] = 'en-US,en;q=0.9';
+    headers['Sec-Fetch-Dest'] = ajax ? 'empty' : 'document';
+    headers['Sec-Fetch-Mode'] = ajax ? 'cors' : 'navigate';
+    headers['Sec-Fetch-Site'] = 'same-origin';
     if (ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
     if (method === 'POST') headers.Origin = baseUrl;
     if (options.body !== undefined) headers['Content-Type'] = options.contentType ?? 'application/json';
@@ -287,10 +313,12 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     }
     if (raw.status < 200 || raw.status >= 300) throw new AirOsError(`رد الجهاز على ${route} برمز HTTP ${raw.status}.`);
     let parsed: unknown;
-    try { parsed = JSON.parse(raw.text); }
+    try { parsed = parseLooseJson(raw.text); }
     catch {
       if (LOGIN_FORM.test(raw.text)) throw new SessionExpired(`أعاد الجهاز صفحة الدخول بدل بيانات ${route}؛ الجلسة غير مؤسسة.`);
-      throw new AirOsError(`استجاب الجهاز على ${route} بمحتوى ليس JSON${HTML_PAGE.test(raw.text) ? ' (صفحة HTML)' : ''}. قد لا يدعم هذا الإصدار من airOS هذا المسار.`);
+      const ctype = headerValue(raw.headers, 'content-type') || '—';
+      const head = raw.text.replace(/\s+/g, ' ').trim().slice(0, 160) || '(فارغ)';
+      throw new AirOsError(`استجاب الجهاز على ${route} بمحتوى ليس JSON${HTML_PAGE.test(raw.text) ? ' (صفحة HTML)' : ''}. [HTTP ${raw.status}، النوع=${ctype}، الطول=${raw.text.length}، البداية: ${head}]`);
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new AirOsError(`صيغة استجابة ${route} غير مدعومة.`);
     return parsed as Record<string, unknown>;
@@ -325,39 +353,51 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     }
   };
 
-  /* ── airOS 5/6: multipart POST /login.cgi ── */
+  /** The web UI opens index.cgi right after logging in; python-airos does the same to activate the session. */
+  const activateV6Session = async () => { await send('/index.cgi', { ajax: false, referer: `${baseUrl}/login.cgi` }); };
+
+  /* ── airOS 5/6: POST /login.cgi ── */
   const loginV6 = async () => {
     const pre = await send('/login.cgi', { ajax: false, referer: `${baseUrl}/` });
     if (pre.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
     const boundary = `----NanoLink${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
     const part = (name: string, value: string) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
-    const body = part('uri', '/index.cgi') + part('username', username) + part('password', input.password) + `--${boundary}--\r\n`;
-    const raw = await send('/login.cgi', {
-      method: 'POST', body, contentType: `multipart/form-data; boundary=${boundary}`,
-      ajax: false, referer: `${baseUrl}/login.cgi`,
-    });
-    if (raw.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
-    // Only an explicit error marker proves a wrong password; a bare bounce back to the login page is ambiguous
-    // (rate limit, session limit, missing cookie), so it is reported with a trace instead of blaming the password.
-    const explicitBad = /errmsg|invalid|incorrect|wrong|failed/i.test(raw.location) || /invalid\s+(?:credentials|user|password)|incorrect|wrong\s+(?:user|password)/i.test(raw.text);
-    if (raw.status === 401 || raw.status === 403) throw new AuthRejected(`رفض الجهاز الدخول ${trace('v6', raw)}.`, explicitBad);
-    if (raw.status >= 300 && raw.status < 400) {
-      if (/login\.cgi/i.test(raw.location)) {
-        throw new AuthRejected(explicitBad
-          ? 'اسم المستخدم أو كلمة المرور غير صحيحين.'
-          : `أعاد الجهاز صفحة الدخول بعد الإرسال دون تأكيد سبب واضح ${trace('v6', raw)}.`, explicitBad);
+    const multipart = part('uri', '/index.cgi') + part('username', username) + part('password', input.password) + `--${boundary}--\r\n`;
+    const urlencoded = new URLSearchParams({ uri: '/index.cgi', username, password: input.password }).toString();
+
+    /** One login POST. Returns null on success, or the failure to report. */
+    const attempt = async (style: 'multipart' | 'urlencoded'): Promise<AuthRejected | null> => {
+      const raw = await send('/login.cgi', {
+        method: 'POST', ajax: false, referer: `${baseUrl}/login.cgi`,
+        body: style === 'multipart' ? multipart : urlencoded,
+        contentType: style === 'multipart' ? `multipart/form-data; boundary=${boundary}` : 'application/x-www-form-urlencoded',
+      });
+      if (raw.status === 404) throw new FlavorUnsupported('هذا الجهاز لا يوفّر /login.cgi.');
+      // Only an explicit error marker proves a wrong password; a bare bounce back to the login page is ambiguous
+      // (rate limit, session limit, missing cookie), so it is reported with a trace instead of blaming the password.
+      const explicitBad = /errmsg|invalid|incorrect|wrong|failed/i.test(raw.location) || /invalid\s+(?:credentials|user|password)|incorrect|wrong\s+(?:user|password)/i.test(raw.text);
+      const label = `v6-${style}`;
+      if (raw.status === 401 || raw.status === 403) return new AuthRejected(`رفض الجهاز الدخول ${trace(label, raw)}.`, explicitBad);
+      if (raw.status >= 300 && raw.status < 400) {
+        if (/login\.cgi/i.test(raw.location)) {
+          return new AuthRejected(explicitBad ? 'اسم المستخدم أو كلمة المرور غير صحيحين.' : `أعاد الجهاز صفحة الدخول بعد الإرسال دون تأكيد سبب واضح ${trace(label, raw)}.`, explicitBad);
+        }
+      } else if (raw.status === 200) {
+        if (LOGIN_FORM.test(raw.text)) {
+          return new AuthRejected(explicitBad ? 'اسم المستخدم أو كلمة المرور غير صحيحين.' : `أعاد الجهاز نموذج الدخول دون رسالة خطأ واضحة ${trace(label, raw)}.`, explicitBad);
+        }
+      } else {
+        throw new AirOsError(`رد الجهاز على /login.cgi برمز HTTP ${raw.status}.`);
       }
-    } else if (raw.status === 200) {
-      if (LOGIN_FORM.test(raw.text)) {
-        throw new AuthRejected(explicitBad
-          ? 'اسم المستخدم أو كلمة المرور غير صحيحين.'
-          : `أعاد الجهاز نموذج الدخول دون رسالة خطأ واضحة ${trace('v6', raw)}.`, explicitBad);
-      }
-    } else {
-      throw new AirOsError(`رد الجهاز على /login.cgi برمز HTTP ${raw.status}.`);
-    }
-    // The web UI opens index.cgi right after logging in; this activates the session on some builds.
-    await send('/index.cgi', { ajax: false, referer: `${baseUrl}/login.cgi` });
+      return null;
+    };
+
+    let failure = await attempt('multipart');
+    // Retry once in the other body style only when the first answer was ambiguous (never after an explicit wrong password,
+    // so a real bad password is not sent twice and does not double the device's lockout counter).
+    if (failure && !failure.definitive) failure = await attempt('urlencoded');
+    if (failure) throw failure;
+    await activateV6Session();
   };
 
   /** Logs in (trying the known style, else v8 then v6) and returns the first valid status.cgi. */
@@ -370,7 +410,15 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       jar.set('ok', '1'); // the airOS login page sets this "cookies enabled" marker from JavaScript
       try {
         if (candidate === 'v8') await loginV8(); else await loginV6();
-        const status = await getJson('/status.cgi');
+        let status: Record<string, unknown>;
+        try { status = await getJson('/status.cgi'); }
+        catch (error) {
+          // python-airos logs empty status answers right after an airOS 6 login: re-activate the session and retry once.
+          if (candidate !== 'v6' || error instanceof AuthRejected) throw error;
+          await activateV6Session();
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          status = await getJson('/status.cgi');
+        }
         flavor = candidate;
         return status;
       } catch (error) {
