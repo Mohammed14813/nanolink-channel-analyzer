@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Btn, Card } from '../components/ui';
+import StationsPanel from '../components/StationsPanel';
 import { AirOsSnapshot, RealConnection } from '../services/real';
 
 const labels: Record<string, string> = {
@@ -102,6 +103,7 @@ export default function RealDashboard({ connection, onDisconnect }: { connection
           {fields.length ? <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{fields.map((field) => <div key={field.label} className="rounded-lg bg-slate-900 p-3"><div className="text-xs text-slate-400">{field.label}</div><div className="mt-1 break-all text-sm font-semibold" dir="auto">{field.value}</div></div>)}</div> : <p className="text-sm text-slate-400">لم يتوفر حقل حالة معروف بعد. يمكن فتح الاستجابة الأصلية للمساعدة في توافق إصدار airOS.</p>}
           {showRaw && <pre dir="ltr" className="mt-3 max-h-96 overflow-auto rounded-lg bg-slate-950 p-3 text-xs text-slate-300">{JSON.stringify({ publicInfo: snapshot.publicInfo, status: snapshot.status }, null, 2)}</pre>}
         </Card>
+        <Card><StationsPanel snapshot={snapshot} connection={connection} /></Card>
         <p className="text-center text-xs text-slate-500">بيانات الدخول تبقى في ذاكرة التطبيق مؤقتًا لإبقاء جلسة الاتصال، وتُمحى عند قطع الاتصال أو إغلاق التطبيق.</p>
       </div>
     </main>

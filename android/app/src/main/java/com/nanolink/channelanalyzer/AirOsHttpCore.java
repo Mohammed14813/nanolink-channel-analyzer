@@ -72,13 +72,21 @@ final class AirOsHttpCore {
     /* ───────────── request ───────────── */
 
     static Response execute(String urlText, String method, Map<String, String> headers, String data, String tlsPin) throws Exception {
+        return execute(urlText, method, headers, data, tlsPin, READ_TIMEOUT_MS);
+    }
+
+    static Response execute(String urlText, String method, Map<String, String> headers, String data, String tlsPin, int readTimeoutMs) throws Exception {
         URL url = new URL(urlText);
         requirePrivateLan(url);
-        return executeUnchecked(url, method, headers, data, tlsPin);
+        return executeUnchecked(url, method, headers, data, tlsPin, readTimeoutMs);
     }
 
     /** Same as {@link #execute} without the LAN-address rule; package-private so tests can use 127.0.0.1. */
     static Response executeUnchecked(URL url, String methodName, Map<String, String> headers, String data, String tlsPin) throws Exception {
+        return executeUnchecked(url, methodName, headers, data, tlsPin, READ_TIMEOUT_MS);
+    }
+
+    static Response executeUnchecked(URL url, String methodName, Map<String, String> headers, String data, String tlsPin, int readTimeoutMs) throws Exception {
         String method = methodName == null ? "GET" : methodName.toUpperCase(Locale.ROOT);
         if (!method.equals("GET") && !method.equals("POST")) throw new IllegalArgumentException("Only GET and POST requests are permitted.");
         HttpURLConnection connection;
@@ -95,7 +103,8 @@ final class AirOsHttpCore {
         }
         try {
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            connection.setReadTimeout(READ_TIMEOUT_MS);
+            if (readTimeoutMs < READ_TIMEOUT_MS || readTimeoutMs > 120000) throw new IllegalArgumentException("The request timeout must be between 10 and 120 seconds.");
+            connection.setReadTimeout(readTimeoutMs);
             // The device itself may answer 304; the app never sends validators, and nothing may be cached.
             connection.setUseCaches(false);
             connection.setDefaultUseCaches(false);

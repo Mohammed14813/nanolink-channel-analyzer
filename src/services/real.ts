@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { runDiscoveredSpeedTest, SpeedTestResult, SpeedTestTarget } from './airOsSpeedTest';
 
 export type DeviceProtocol = 'https' | 'http';
 /** v8 = airOS 8.x (JSON /api/auth + X-CSRF-ID). v6 = airOS 5/6 (multipart /login.cgi). */
@@ -36,6 +37,7 @@ export interface RealConnection {
   flavor: AirOsFlavor;
   initialSnapshot: AirOsSnapshot;
   readStatus: () => Promise<AirOsSnapshot>;
+  runSpeedTest: (target: SpeedTestTarget) => Promise<SpeedTestResult>;
 }
 
 interface NativeResponse {
@@ -47,7 +49,7 @@ interface NativeResponse {
 }
 interface AirOsNativePlugin {
   probeCertificate(options: { url: string }): Promise<CertificateInfo>;
-  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string }): Promise<NativeResponse>;
+  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string; timeoutMs?: number }): Promise<NativeResponse>;
 }
 const AirOsHttp = registerPlugin<AirOsNativePlugin>('AirOsHttp');
 
@@ -204,6 +206,7 @@ interface SendOptions {
   /** true (default): XHR-style JSON request. false: browser navigation / form post. */
   ajax?: boolean;
   referer?: string;
+  timeoutMs?: number;
 }
 
 const LOGIN_FORM = /<input[^>]+name\s*=\s*["']?password/i;
@@ -239,6 +242,7 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       response = await AirOsHttp.request({
         url: `${baseUrl}${path}`, method, headers, data: options.body,
         tlsPin: input.protocol === 'https' ? tlsPin : undefined,
+        timeoutMs: options.timeoutMs,
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -394,6 +398,22 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
           const nextPublicInfo = await fetchPublicInfo(nextWarnings);
           return buildSnapshot(nextStatus, nextPublicInfo, nextWarnings, { model: snapshot.model, firmware: snapshot.firmware });
         } catch (error) { throw errorForNetwork(error, input.protocol); }
+      },
+      runSpeedTest: async (target) => {
+        const getPage = async (path: string) => {
+          const raw = await send(cacheBuster(path), { ajax: false });
+          return { status: raw.status, body: raw.text, location: raw.location };
+        };
+        const postForm = async (path: string, data: string, timeoutMs: number) => {
+          const raw = await send(path, {
+            method: 'POST', body: data,
+            contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+            ajax: false, timeoutMs,
+          });
+          return { status: raw.status, body: raw.text, location: raw.location };
+        };
+        try { return await runDiscoveredSpeedTest(getPage, postForm, target); }
+        catch (error) { throw errorForNetwork(error, input.protocol); }
       },
     };
   } catch (error) { throw errorForNetwork(error, input.protocol); }

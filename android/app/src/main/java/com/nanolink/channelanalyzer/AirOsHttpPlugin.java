@@ -45,12 +45,14 @@ public class AirOsHttpPlugin extends Plugin {
                 String key = keys.next();
                 headers.put(key, requested.optString(key, ""));
             }
+            int readTimeoutMs = call.getInt("timeoutMs", AirOsHttpCore.READ_TIMEOUT_MS);
             AirOsHttpCore.Response response = AirOsHttpCore.execute(
                 call.getString("url", ""),
                 call.getString("method", "GET"),
                 headers,
                 call.getString("data", null),
-                call.getString("tlsPin", "")
+                call.getString("tlsPin", ""),
+                readTimeoutMs
             );
             JSObject responseHeaders = new JSObject();
             for (Map.Entry<String, String> header : response.headers.entrySet()) responseHeaders.put(header.getKey(), header.getValue());
