@@ -9,6 +9,8 @@ export interface ConnectInput {
   password: string;
   protocol: DeviceProtocol;
   port: string;
+  /** Short network timeouts: for probing units that may not be reachable from the phone. */
+  quick?: boolean;
 }
 export interface CertificateInfo {
   sha256: string;
@@ -58,10 +60,12 @@ interface NativeResponse {
   setCookies?: string[];
 }
 interface AirOsNativePlugin {
-  probeCertificate(options: { url: string }): Promise<CertificateInfo>;
-  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string }): Promise<NativeResponse>;
+  probeCertificate(options: { url: string; connectTimeoutMs?: number; readTimeoutMs?: number }): Promise<CertificateInfo>;
+  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string; connectTimeoutMs?: number; readTimeoutMs?: number }): Promise<NativeResponse>;
 }
 const AirOsHttp = registerPlugin<AirOsNativePlugin>('AirOsHttp');
+/** Short timeouts for probing a unit that may be unreachable from the phone: fail in seconds, not half a minute. */
+const QUICK_TIMEOUTS = { connectTimeoutMs: 3000, readTimeoutMs: 6000 };
 
 /* ───────────────────────── errors ───────────────────────── */
 
@@ -220,7 +224,7 @@ export async function probeDeviceCertificate(input: ConnectInput): Promise<Certi
   if (input.protocol !== 'https') throw new Error('فحص الشهادة متاح عند اختيار HTTPS فقط.');
   try {
     // TLS handshake only: no HTTP request is sent and no credentials leave the app.
-    return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/` });
+    return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/`, ...(input.quick ? QUICK_TIMEOUTS : {}) });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw errorForNetwork(new Error(`[GET / TLS-handshake] ${detail}`), 'https');
@@ -288,6 +292,7 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       response = await AirOsHttp.request({
         url: `${baseUrl}${path}`, method, headers, data: options.body,
         tlsPin: input.protocol === 'https' ? tlsPin : undefined,
+        ...(input.quick ? QUICK_TIMEOUTS : {}),
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -324,6 +329,8 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       throw new AirOsError(`أعاد الجهاز توجيه ${route} إلى ${raw.location} (HTTP ${raw.status}). إن كان العنوان يبدأ بـ https فاختر HTTPS والمنفذ 443.`);
     }
     if (raw.status < 200 || raw.status >= 300) throw new AirOsError(`رد الجهاز على ${route} برمز HTTP ${raw.status}.`);
+    // An empty answer (typically HTTP 204) means the device dropped/never activated the session: re-login, do not just fail.
+    if (raw.text.trim() === '') throw new SessionExpired(`ردّ الجهاز على ${route} بجواب فارغ (HTTP ${raw.status})؛ الجلسة غير نشطة وسيُعاد تسجيل الدخول.`);
     let parsed: unknown;
     try { parsed = parseLooseJson(raw.text); }
     catch {

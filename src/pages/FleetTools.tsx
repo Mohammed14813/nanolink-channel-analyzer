@@ -65,12 +65,14 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     patch(unit.key, { auth: 'checking', message: 'جارٍ الفحص…', pendingCert: undefined });
     let result: CheckOutcome | null = null;
     let used: { protocol: DeviceProtocol; port: string } | null = null;
+    const tried: string[] = []; // every connection failure, so the message shows HTTP and HTTPS, not only the last one
     if (checkMode !== 'tool') {
       const attempts: Array<[DeviceProtocol, string]> = approved ? [approved] : unitProtocol === 'auto' ? [['http', '80'], ['https', '443']] : [[unitProtocol, unitPort.trim()]];
       for (const [protocol, port] of attempts) {
         patch(unit.key, { message: `تجربة ${protocol.toUpperCase()}:${port}…` });
         result = await checkUnit(unit, { protocol, port, trustNewCerts: trustNew }, approvedPin);
         used = { protocol, port };
+        if (result.auth === 'error') tried.push(`${protocol.toUpperCase()}:${port} — ${result.message}`);
         if (result.auth !== 'error') break; // only a connection failure moves on to the other protocol; a wrong password never retries
       }
     }
@@ -89,7 +91,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     const tool = await verifyViaTool(connection, { ip: unit.ip, username: unit.username.trim(), password: unit.password, port: used?.port ?? '80' });
     patch(unit.key, {
       auth: tool.auth, reading: undefined, via: tool.auth === 'ok' ? 'tool' : undefined, usedPort: tool.port, speedSample: tool.speed,
-      message: tool.auth === 'error' && result ? `${result.message} | الأداة: ${tool.message}` : tool.message,
+      message: tool.auth === 'error' && result ? `${tried.length ? tried.join(' | ') : result.message} | الأداة: ${tool.message}` : tool.message,
     });
   }
 
