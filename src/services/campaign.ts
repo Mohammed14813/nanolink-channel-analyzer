@@ -59,6 +59,14 @@ export interface CampaignOptions {
   shouldStop?: () => boolean;
   /** How long the units get to come back after a channel change before the campaign rolls back. */
   recoveryTimeoutMs?: number;
+  /** Extra wait after the units are back, so the link settles before it is measured. */
+  settleMs?: number;
+  /** Called with the original channel BEFORE anything is changed (so it can be persisted for crash recovery). */
+  onOriginal?: (mhz: number) => void;
+  /** Called when the run is over and the device is back on its original channel (or was never touched). */
+  onSettledSafe?: () => void;
+  /** Called when one channel is fully measured on all units. */
+  onChannelDone?: (run: ChannelRun) => void;
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
@@ -74,6 +82,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
   const update = () => options.onUpdate?.(JSON.parse(JSON.stringify(outcome)) as CampaignOutcome);
   const recoveryTimeoutMs = options.recoveryTimeoutMs ?? 120_000;
   const pollMs = options.pollMs ?? 4_000;
+  const settleMs = options.settleMs ?? 10_000;
   const outcome: CampaignOutcome = { originalMHz: null, runs: [], restored: true, untouched: true };
 
   if (!actions.available) { outcome.aborted = actions.reason; return outcome; }
@@ -94,6 +103,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
   if (outcome.originalMHz === null) { outcome.aborted = 'تعذر تحديد القناة الأصلية، فلا يمكن ضمان الرجوع إليها. لم يُغيَّر شيء.'; return outcome; }
   if (expectedStations === 0) { outcome.aborted = 'لا توجد محطات مرتبطة الآن؛ لن يبدأ الاختبار لأن الرجوع لا يمكن التحقق منه.'; return outcome; }
   const original = outcome.originalMHz;
+  options.onOriginal?.(original);
 
   /** Polls the main node until it reports `targetMHz` with all the units linked again. */
   const waitForRecovery = async (targetMHz: number): Promise<boolean> => {
@@ -140,6 +150,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
         outcome.aborted = 'لم تعد العلب في المهلة؛ تم التراجع إلى القناة الأصلية بدل متابعة القنوات.';
         break;
       }
+      if (settleMs > 0) { progress(`انتظار استقرار الرابط على ${target} MHz…`); await sleep(settleMs); }
       for (const unit of units) {
         if (options.shouldStop?.()) break;
         progress(`فحص ${unit.name} على ${target} MHz…`);
@@ -154,6 +165,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
         run.units.push(result);
         update();
       }
+      options.onChannelDone?.(run);
     }
   } finally {
     if (changedDevice) {
@@ -175,6 +187,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
       }
     }
   }
+  if (outcome.untouched || outcome.restored) options.onSettledSafe?.();
   return outcome;
 }
 

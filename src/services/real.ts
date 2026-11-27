@@ -501,7 +501,7 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       family: snapshot.family, model: snapshot.model, firmware: snapshot.firmware, initialSnapshot: snapshot,
       getPage: async (path: string) => {
         if (!/^\/[A-Za-z0-9_\-./]*(\?[A-Za-z0-9_=&.\-]*)?$/.test(path)) throw new AirOsError('مسار غير صالح.');
-        if (/apply|discard|reboot|reset|restart|upgrade|firmware|logout|kick|default|cfg|backup|delete|remove/i.test(path.split('?')[0])) throw new AirOsError('وضع القراءة فقط: هذه الصفحة تغيّر الجهاز بمجرد فتحها، فلن تُفتح.');
+        if (/airview|survey|align|discover|apply|discard|reboot|reset|restart|upgrade|firmware|logout|kick|default|cfg|backup|delete|remove/i.test(path.split('?')[0])) throw new AirOsError('وضع القراءة فقط: هذه الصفحة تغيّر الجهاز بمجرد فتحها، فلن تُفتح.');
         try {
           const fetchPage = async () => {
             let raw = await send(cacheBuster(path), { ajax: false });

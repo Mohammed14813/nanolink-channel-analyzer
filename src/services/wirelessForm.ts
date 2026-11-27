@@ -99,20 +99,29 @@ export function buildBody(form: WirelessForm, mhz: number): { body: string; cont
   return { body: pairs.map(([n, v]) => `${encodeURIComponent(n)}=${encodeURIComponent(v)}`).join('&'), contentType: 'application/x-www-form-urlencoded', from, to: value };
 }
 
-/** Frequency changes learned from the device's own form. Speed Test is not part of it: ranking then uses link quality. */
-export const learnedActions: DeviceActions = {
-  available: true,
-  reason: '',
-  async setFrequency(main, mhz) {
-    const form = await learnWirelessForm(main);
-    const problem = await sanityProblem(main, form);
-    if (problem) throw new Error(problem);
-    const request = buildBody(form, mhz);
-    main.allowWrite(form.action.startsWith('/') ? form.action : `/${form.action}`);
-    const posted = await main.postForm(form.action.startsWith('/') ? form.action : `/${form.action}`, request.body, request.contentType);
-    if (posted.status >= 400) throw new Error(`رفض الجهاز النموذج (HTTP ${posted.status}).`);
-    const applied = await main.applyPending();
-    if (applied.status >= 400) throw new Error(`رفض الجهاز التطبيق (HTTP ${applied.status}).`);
-  },
-  async runSpeedTest() { return { values: [] }; },
-};
+/**
+ * Frequency changes learned from the device's own form. `useApply=false` presses only the equivalent of «OK/Change»
+ * (the form POST); `useApply=true` additionally commits with /apply.cgi. Speed Test is not part of this: the ranking
+ * then uses link quality read from each unit.
+ */
+export function makeLearnedActions(useApply: boolean): DeviceActions {
+  return {
+    available: true,
+    reason: '',
+    async setFrequency(main, mhz) {
+      const form = await learnWirelessForm(main);
+      const problem = await sanityProblem(main, form);
+      if (problem) throw new Error(problem);
+      const request = buildBody(form, mhz);
+      const action = form.action.startsWith('/') ? form.action : `/${form.action}`;
+      main.allowWrite(action);
+      const posted = await main.postForm(action, request.body, request.contentType);
+      if (posted.status >= 400) throw new Error(`رفض الجهاز النموذج (HTTP ${posted.status}).`);
+      if (useApply) {
+        const applied = await main.applyPending();
+        if (applied.status >= 400) throw new Error(`رفض الجهاز التطبيق (HTTP ${applied.status}).`);
+      }
+    },
+    async runSpeedTest() { return { values: [] }; },
+  };
+}

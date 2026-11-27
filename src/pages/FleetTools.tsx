@@ -1,15 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Btn, Card, Field, inp } from '../components/ui';
-import { MainView } from '../services/airosView';
+import { MainView, parseMain } from '../services/airosView';
 import { AUTH_LABEL, buildReport, checkUnit, CheckContext, FleetUnit, mergeUnits, readingFrom } from '../services/fleet';
 import { buildCampaignReport, CampaignOutcome, runCampaign } from '../services/campaign';
 import { describeUnit, findProfile, unconfirmedActions } from '../services/deviceActions';
-import { RealConnection } from '../services/real';
+import { DeviceProtocol, RealConnection } from '../services/real';
 import { formatFingerprint } from '../services/pins';
-import { buildBody, learnedActions, learnWirelessForm, sanityProblem, WirelessForm } from '../services/wirelessForm';
+import { buildBody, makeLearnedActions, learnWirelessForm, sanityProblem, WirelessForm } from '../services/wirelessForm';
 import { discoverPaths, discoveryReport } from '../services/discovery';
 import { buildRankingReport, rankUnits, sharedBest } from '../services/ranking';
 
+const PENDING_KEY = 'nanolink.pendingRestore';
+function readPending(): { mhz: number; at: string } | null {
+  try { const raw = localStorage.getItem(PENDING_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; }
+}
+function writePending(value: { mhz: number; at: string } | null) {
+  try { if (value) localStorage.setItem(PENDING_KEY, JSON.stringify(value)); else localStorage.removeItem(PENDING_KEY); } catch { /* storage unavailable */ }
+}
+/** Last safety net before the text leaves the app: hide MAC addresses and private IPs if any slipped in. */
+const scrub = (text: string) => text
+  .replace(/\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g, 'XX:XX:XX:XX:XX:XX')
+  .replace(/\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b/g, 'x.x.x.x');
+const isDfs = (mhz: number) => mhz >= 5250 && mhz <= 5725;
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export default function FleetTools({ connection, main }: { connection: RealConnection; main: MainView }) {
@@ -21,6 +33,9 @@ export default function FleetTools({ connection, main }: { connection: RealConne
   const [busy, setBusy] = useState<'' | 'check' | 'read' | 'campaign' | 'discover' | 'learn'>('');
   const [progress, setProgress] = useState('');
   const [trustNew, setTrustNew] = useState(false);
+  // The units' own web service can differ from the main node's (e.g. main on HTTPS, units on HTTP port 80).
+  const [unitProtocol, setUnitProtocol] = useState<DeviceProtocol>('http');
+  const [unitPort, setUnitPort] = useState('80');
   const [sameUser, setSameUser] = useState('');
   const [samePass, setSamePass] = useState('');
   const [channelsText, setChannelsText] = useState('');
@@ -32,12 +47,18 @@ export default function FleetTools({ connection, main }: { connection: RealConne
   const [discovery, setDiscovery] = useState('');
   const [learned, setLearned] = useState<{ form: WirelessForm; problem: string | null } | null>(null);
   const [learnError, setLearnError] = useState('');
+  const [useApply, setUseApply] = useState(false); // default: only «OK/Change», not Apply
+  const [settleSec, setSettleSec] = useState('10');
+  const [skipDfs, setSkipDfs] = useState(true);
+  const [pending, setPending] = useState<{ mhz: number; at: string } | null>(() => readPending());
+  const [fixMessage, setFixMessage] = useState('');
+  const [pickChannel, setPickChannel] = useState('');
 
   // Keep the unit list in step with the main node's station list without losing typed credentials.
   useEffect(() => { setUnits((previous) => mergeUnits(previous, main.stations)); }, [main.stations]);
 
   const patch = (key: string, changes: Partial<FleetUnit>) => setUnits((previous) => previous.map((unit) => (unit.key === key ? { ...unit, ...changes } : unit)));
-  const ctx = (): CheckContext => ({ protocol: connection.protocol, port: String(connection.port), trustNewCerts: trustNew });
+  const ctx = (): CheckContext => ({ protocol: unitProtocol, port: unitPort.trim(), trustNewCerts: trustNew });
 
   async function checkOne(unit: FleetUnit, approvedPin = '') {
     patch(unit.key, { auth: 'checking', message: 'جارٍ الفحص…', pendingCert: undefined });
@@ -100,7 +121,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     for (let f = centre - span; f <= centre + span; f += step) if (f !== centre && f >= 2000 && f <= 7200) list.push(f);
     return list;
   }, [main.frequencyMHz.value, windowMHz, stepMHz, learned]);
-  const channels = manualChannels.length ? manualChannels : autoChannels;
+  const channels = (manualChannels.length ? manualChannels : autoChannels).filter((mhz) => !(skipDfs && isDfs(mhz)));
   const validUnits = units.filter((unit) => unit.auth === 'ok' && !unit.excluded && connections.current.has(unit.key));
   const combos = useMemo(() => {
     const seen = new Map<string, { text: string; supported: boolean; names: string[] }>();
@@ -114,7 +135,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     validUnits.forEach((unit) => add(unit.name, connections.current.get(unit.key)!));
     return [...seen.values()];
   }, [connection, validUnits.map((unit) => unit.key).join('|')]);
-  const activeActions = learned && !learned.problem ? learnedActions : unconfirmedActions;
+  const activeActions = useMemo(() => (learned && !learned.problem ? makeLearnedActions(useApply) : unconfirmedActions), [learned, useApply]);
   const canRun = activeActions.available && understood && channels.length > 0 && validUnits.length > 0 && !busy;
 
   async function learn() {
@@ -127,25 +148,90 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     finally { setBusy(''); }
   }
 
+  async function gatherDiscovery() {
+    const results = [];
+    const targets: Array<[string, RealConnection]> = [['العلبة الرئيسية — ' + describeUnit(connection), connection]];
+    const done = new Set([describeUnit(connection)]);
+    for (const unit of validUnits) { // one representative per distinct type
+      const conn = connections.current.get(unit.key)!;
+      if (!done.has(describeUnit(conn))) { done.add(describeUnit(conn)); targets.push([`علبة فرعية — ${describeUnit(conn)}`, conn]); }
+    }
+    for (const [label, conn] of targets) {
+      setProgress(`قراءة صفحات ${label}…`);
+      try { results.push(await discoverPaths(conn, label)); }
+      catch (error) { results.push({ label, indexStatus: 0, links: [], pages: [], forms: [], controls: [], scriptHints: [], notes: [error instanceof Error ? error.message : String(error)] }); }
+    }
+    return results;
+  }
+
   async function discover() {
     if (busy) return;
-    setBusy('discover');
-    setDiscovery('');
-    const results = [];
+    setBusy('discover'); setDiscovery('');
+    try { setDiscovery(scrub(discoveryReport(await gatherDiscovery()))); }
+    finally { setBusy(''); setProgress(''); }
+  }
+
+  /** One button: everything the app can learn about the network and the devices' web UI, read only, as one text to send. */
+  async function extractAll() {
+    if (busy) return;
+    setBusy('discover'); setDiscovery('');
+    const out: string[] = [`NanoLink — استخراج كامل (قراءة فقط) — ${new Date().toLocaleString('ar')}`, ''];
     try {
-      const targets: Array<[string, RealConnection]> = [['العلبة الرئيسية — ' + describeUnit(connection), connection]];
-      const done = new Set([describeUnit(connection)]);
-      for (const unit of validUnits) { // one representative per distinct type
-        const conn = connections.current.get(unit.key)!;
-        if (!done.has(describeUnit(conn))) { done.add(describeUnit(conn)); targets.push([`${unit.name} — ${describeUnit(conn)}`, conn]); }
-      }
-      for (const [label, conn] of targets) {
-        setProgress(`قراءة صفحات ${label}…`);
-        try { results.push(await discoverPaths(conn, label)); }
-        catch (error) { results.push({ label, indexStatus: 0, links: [], pages: [], forms: [], notes: [error instanceof Error ? error.message : String(error)] }); }
-      }
-      setDiscovery(discoveryReport(results));
+      out.push('## العلبة الرئيسية', describeUnit(connection),
+        `التردد الحالي: ${main.frequencyMHz.value ?? '—'} MHz | عرض القناة: ${main.channelWidthMHz.value ?? '—'} MHz | عدد المحطات: ${main.stations.length}`,
+        `الاتصال بالرئيسية: ${connection.protocol}:${connection.port} | الاتصال بالفرعية في التطبيق: ${unitProtocol}:${unitPort}`, '');
+      out.push('## العلب الفرعية (دون IP أو MAC أو كلمات مرور)');
+      unitsRef.current.forEach((unit, index) => out.push(`علبة ${index + 1}: ${unit.excluded ? 'مستبعدة' : AUTH_LABEL[unit.auth].text}${unit.auth !== 'ok' && unit.message ? ` — ${unit.message}` : ''}${unit.reading ? ` | ${unit.reading.model} | ${unit.reading.firmware} | ${unit.reading.frequencyMHz ?? '—'} MHz` : ''}`));
+      out.push('', '## نموذج تغيير القناة (Wireless)');
+      setProgress('التعرف على نموذج Wireless…');
+      try {
+        const form = await learnWirelessForm(connection);
+        const problem = await sanityProblem(connection, form);
+        setLearned({ form, problem });
+        out.push(`الصفحة: ${form.page} | هدف الإرسال: ${form.action} | الترميز: ${form.enctype}`,
+          `حقل التردد: ${form.freqField} | قيمته الحالية: ${form.currentMHz ?? '—'}`,
+          `القنوات المتاحة في الجهاز: ${[...form.options.keys()].sort((x, y) => x - y).join(', ')}`,
+          `عدد الحقول التي ستُرسل: ${form.pairs.length}`, `أسماء الحقول: ${form.pairs.map(([name]) => name).join(', ')}`,
+          problem ? `فحص السلامة: فشل — ${problem}` : 'فحص السلامة: ناجح');
+      } catch (error) { out.push(`فشل التعرف: ${error instanceof Error ? error.message : String(error)}`); }
+      out.push('');
+      out.push(discoveryReport(await gatherDiscovery()));
+      setDiscovery(scrub(out.join('\n')));
+    } catch (error) {
+      out.push(`توقف الاستخراج: ${error instanceof Error ? error.message : String(error)}`);
+      setDiscovery(scrub(out.join('\n')));
     } finally { setBusy(''); setProgress(''); }
+  }
+
+  /** Sets a channel (same «OK» path as the campaign) and waits until the real frequency matches. */
+  async function setAndVerify(mhz: number): Promise<boolean> {
+    await activeActions.setFrequency(connection, mhz);
+    for (let waited = 0; waited <= 90_000; waited += 4_000) {
+      try { if (parseMain((await connection.readStatus()).status).frequencyMHz.value === mhz) return true; } catch { /* still re-tuning */ }
+      await pause(4_000);
+    }
+    return false;
+  }
+  async function restoreNow() {
+    if (!pending || busy || !activeActions.available) { if (!activeActions.available) setFixMessage('اضغط «تعرّف تلقائيًا على تغيير القناة» أولًا ثم أعد المحاولة.'); return; }
+    setBusy('learn'); setFixMessage('جارٍ إرجاع القناة الأصلية…');
+    try {
+      if (await setAndVerify(pending.mhz)) { writePending(null); setPending(null); setFixMessage('رجعت القناة الأصلية وتم التحقق منها.'); }
+      else setFixMessage('لم يتأكد الرجوع. افتح العلبة الرئيسية يدويًا وأعد القناة.');
+    } catch (error) { setFixMessage(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(''); }
+  }
+  async function pinChannel() {
+    const mhz = Number(pickChannel);
+    if (!mhz || busy || !understood || !activeActions.available) return;
+    setBusy('learn'); setFixMessage(`تثبيت ${mhz} MHz…`);
+    try { setFixMessage((await setAndVerify(mhz)) ? `ثُبّتت القناة ${mhz} MHz وتم التحقق منها.` : `لم يتأكد تغيير القناة إلى ${mhz} MHz.`); }
+    catch (error) { setFixMessage(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(''); }
+  }
+  async function shareReport() {
+    try { if (navigator.share) { await navigator.share({ title: 'تقرير NanoLink', text: report }); return; } } catch { /* cancelled */ }
+    await copyReport();
   }
 
   async function startCampaign() {
@@ -153,14 +239,20 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     stopFlag.current = false;
     setBusy('campaign');
     setOutcome(null);
+    let wake: { release?: () => Promise<void> } | null = null;
+    try { wake = (await (navigator as unknown as { wakeLock?: { request: (t: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock?.request('screen')) ?? null; } catch { /* not supported */ }
     try {
       const result = await runCampaign({
         main: connection,
         units: validUnits.map((unit) => ({ key: unit.key, name: unit.name, connection: connections.current.get(unit.key)! })),
-        channels, actions: activeActions, onProgress: setProgress, onUpdate: setOutcome, shouldStop: () => stopFlag.current,
+        channels, actions: activeActions, onProgress: setProgress, onUpdate: setOutcome,
+        settleMs: Math.max(0, Number(settleSec) || 0) * 1000,
+        onOriginal: (mhz) => { const value = { mhz, at: new Date().toISOString() }; writePending(value); setPending(value); },
+        onSettledSafe: () => { writePending(null); setPending(null); },
+        onChannelDone: (run) => setProgress(`اكتمل فحص ${run.frequencyMHz} MHz على كل العلب.`), shouldStop: () => stopFlag.current,
       });
       setOutcome(result);
-    } finally { setBusy(''); setProgress(''); }
+    } finally { try { await wake?.release?.(); } catch { /* ignore */ } setBusy(''); setProgress(''); }
   }
 
   const report = useMemo(
@@ -176,6 +268,13 @@ export default function FleetTools({ connection, main }: { connection: RealConne
 
   return (
     <div className="space-y-4">
+      {pending && <Card className="space-y-2 border-red-500/60">
+        <h3 className="font-bold text-red-300">فحص سابق لم ينتهِ بأمان</h3>
+        <p className="text-xs text-slate-300">القناة الأصلية كانت <b dir="ltr">{pending.mhz} MHz</b> (قبل الفحص). تأكد أنها رجعت الآن، أو أعدها بالزر.</p>
+        <div className="flex flex-wrap gap-2"><Btn kind="red" onClick={restoreNow} disabled={!!busy}>إرجاع القناة الأصلية الآن</Btn><Btn kind="sec" onClick={() => { writePending(null); setPending(null); }}>تجاهل (رجعت يدويًا)</Btn></div>
+        {!activeActions.available && <p className="text-xs text-amber-200">لإرجاعها من التطبيق اضغط أولًا «تعرّف تلقائيًا على تغيير القناة».</p>}
+        {fixMessage && <p className="text-xs text-slate-200" dir="auto">{fixMessage}</p>}
+      </Card>}
       <Card className="space-y-3">
         <h2 className="font-bold">الأدوات ← Speed Test: العلب وبيانات دخولها</h2>
         <p className="text-xs text-slate-400">تُؤخذ العلب وعناوين IP من قائمة المحطات المرتبطة بالعلبة الرئيسية. اليوزر والباسورد يبقيان في ذاكرة التطبيق فقط ويُمحيان عند قطع الاتصال، ولا يدخلان في التقرير.</p>
@@ -183,10 +282,20 @@ export default function FleetTools({ connection, main }: { connection: RealConne
           <Field label="يوزر مشترك (اختياري)"><input className={inp} dir="ltr" autoComplete="off" value={sameUser} onChange={(event) => setSameUser(event.target.value)} /></Field>
           <Field label="باسورد مشترك (اختياري)"><input className={inp} dir="ltr" type="password" autoComplete="off" value={samePass} onChange={(event) => setSamePass(event.target.value)} /></Field>
         </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="بروتوكول العلب الفرعية">
+            <select className={inp} value={unitProtocol} onChange={(event) => { const value = event.target.value as DeviceProtocol; setUnitProtocol(value); setUnitPort(value === 'https' ? '443' : '80'); }}>
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+            </select>
+          </Field>
+          <Field label="منفذ الويب (Remote WEB Port)"><input className={inp} dir="ltr" inputMode="numeric" value={unitPort} onChange={(event) => setUnitPort(event.target.value)} /></Field>
+        </div>
+        {unitProtocol === 'http' && <p className="rounded-lg bg-amber-500/10 p-2 text-xs text-amber-200">HTTP يرسل اليوزر والباسورد دون تشفير على الشبكة المحلية. مقبول إن كانت شبكة علبك خاصة.</p>}
         <div className="flex flex-wrap gap-2">
           <Btn kind="sec" onClick={fillBlanks} disabled={!sameUser.trim() && !samePass}>تعبئة الحقول الفارغة بهما</Btn>
         </div>
-        {connection.protocol === 'https' && <label className="flex items-start gap-2 text-xs text-slate-300">
+        {unitProtocol === 'https' && <label className="flex items-start gap-2 text-xs text-slate-300">
           <input type="checkbox" className="mt-0.5" checked={trustNew} onChange={(event) => setTrustNew(event.target.checked)} />
           <span>اعتماد شهادة أي علبة جديدة تلقائيًا عند أول اتصال (ثقة أول استخدام). إن تُرك فارغًا تظهر لكل علبة جديدة بصمتها لتوافق عليها. الشهادة المتغيّرة عن المعتمدة سابقًا لا تُعتمد تلقائيًا أبدًا.</span>
         </label>}
@@ -268,13 +377,27 @@ export default function FleetTools({ connection, main }: { connection: RealConne
           {combos.map((combo) => <div key={combo.text} className="flex flex-wrap items-center justify-between gap-2"><span dir="ltr" className="text-slate-300">{combo.text} <span className="text-slate-500">×{combo.names.length}</span></span><span className={`rounded px-2 py-0.5 ${combo.supported ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}`}>{combo.supported ? 'مدعوم' : 'غير مدعوم بعد'}</span></div>)}
         </div>
         <p className="text-xs text-slate-400">الخطوات المبرمجة: حفظ القناة الأصلية ← تغيير مؤقت لكل قناة ← انتظار عودة كل العلب (مهلة تراجع) ← قراءة وSpeed Test لكل علبة صحيحة ← إرجاع القناة الأصلية والتحقق منها دائمًا، حتى عند الفشل أو الإيقاف.</p>
+        <div className="space-y-2 rounded-lg bg-slate-900 p-3 text-xs text-slate-300">
+          <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={useApply} onChange={(event) => setUseApply(event.target.checked)} /><span>استخدم Apply أيضًا بعد «موافق». اتركه مطفأً: يضغط «موافق» فقط. فعّله فقط إن ظهر أن التردد لا يتغيّر بـ«موافق» وحدها على جهازك.</span></label>
+          <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={skipDfs} onChange={(event) => setSkipDfs(event.target.checked)} /><span>تخطّي قنوات DFS (5250–5725 MHz): تحتاج فحص رادار وقد تتأخر العودة أو تُترك فجأة.</span></label>
+          <Field label="انتظار استقرار الرابط بعد كل قناة (ثوانٍ)"><input className={inp} dir="ltr" inputMode="numeric" value={settleSec} onChange={(event) => setSettleSec(event.target.value)} /></Field>
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <Field label="تلقائي: نافذة ± MHz حول القناة الحالية"><input className={inp} dir="ltr" inputMode="numeric" value={windowMHz} onChange={(event) => setWindowMHz(event.target.value)} /></Field>
           <Field label="تلقائي: الخطوة MHz"><input className={inp} dir="ltr" inputMode="numeric" value={stepMHz} onChange={(event) => setStepMHz(event.target.value)} /></Field>
         </div>
         <p className="text-xs text-slate-400" dir="ltr">{manualChannels.length ? 'يدوي' : 'تلقائي'}: {channels.length ? channels.join(', ') : '—'} MHz</p>
+        <div className="space-y-2 rounded-lg bg-emerald-500/10 p-3">
+          <Btn onClick={extractAll} disabled={!!busy}>{busy === 'discover' ? 'جارٍ الاستخراج…' : 'استخراج كل شيء (قراءة فقط)'}</Btn>
+          <ol className="list-decimal space-y-1 pr-5 text-xs text-slate-300">
+            <li>أدخل بيانات العلب واضغط «فحص الباسوردات» أولًا (ليشمل الاستخراج أنواعها).</li>
+            <li>اضغط «استخراج كل شيء» وانتظر حتى ينتهي (دقيقة تقريبًا).</li>
+            <li>اضغط «نسخ نتيجة الاكتشاف» أو «مشاركة»، والصقها في المحادثة معي.</li>
+          </ol>
+          <p className="text-xs text-slate-400">لا يكتب شيئًا على الجهاز ولا يشغّل أي اختبار، ولا يضع كلمات المرور أو MAC أو IP في النتيجة.</p>
+        </div>
         <div className="space-y-2 rounded-lg bg-slate-900 p-3">
-          <Btn onClick={learn} disabled={!!busy}>{busy === 'learn' ? 'جارٍ التعرف…' : 'تعرّف تلقائيًا على تغيير القناة (قراءة فقط)'}</Btn>
+          <Btn kind="sec" onClick={learn} disabled={!!busy}>{busy === 'learn' ? 'جارٍ التعرف…' : 'تعرّف تلقائيًا على تغيير القناة (قراءة فقط)'}</Btn>
           <p className="text-xs text-slate-400">يقرأ نموذج Wireless من الجهاز نفسه ويتحقق أن قيمه كاملة (التردد في النموذج = التردد الحقيقي). لا يرسل شيئًا في هذه الخطوة. بعد نجاحه يُفعَّل الزر أدناه، وتأتي قنوات الفحص التلقائي من خيارات الجهاز نفسه، والترتيب حسب جودة الرابط.</p>
           {learnError && <p className="text-xs text-red-300" dir="auto">{learnError}</p>}
           {learned && <div className={`rounded-lg p-2 text-xs ${learned.problem ? 'bg-red-500/10 text-red-200' : 'bg-emerald-500/10 text-emerald-200'}`} dir="auto">
@@ -283,7 +406,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
           </div>}
           <Btn kind="sec" onClick={discover} disabled={!!busy}>{busy === 'discover' ? 'جارٍ الاكتشاف…' : 'اكتشاف مسارات الجهاز تلقائيًا (قراءة فقط)'}</Btn>
           <p className="text-xs text-slate-400">يقرأ صفحات واجهة كل نوع (Wireless وTools) ويستخرج منها عناوين النماذج وأسماء الحقول بنفسه، دون أي كتابة على الجهاز. انسخ النتيجة وأرسلها لي بدل سجل HAR إن كان الجهاز airOS 5/6.</p>
-          {discovery && <><textarea readOnly dir="ltr" value={discovery} className="h-56 w-full rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-300" /><Btn kind="sec" onClick={() => { void navigator.clipboard.writeText(discovery); }}>نسخ نتيجة الاكتشاف</Btn></>}
+          {discovery && <><textarea readOnly dir="ltr" value={discovery} className="h-56 w-full rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-300" /><div className="flex gap-2"><Btn kind="sec" onClick={() => { void navigator.clipboard.writeText(discovery); }}>نسخ نتيجة الاكتشاف</Btn><Btn kind="sec" onClick={async () => { try { if (navigator.share) await navigator.share({ title: 'استخراج NanoLink', text: discovery }); else await navigator.clipboard.writeText(discovery); } catch { /* cancelled */ } }}>مشاركة</Btn></div></>}
         </div>
         <Field label="أو حدّد القنوات يدويًا (يلغي التلقائي)"><input className={inp} dir="ltr" placeholder="5640, 5660, 5680" value={channelsText} onChange={(event) => setChannelsText(event.target.value)} /></Field>
         <label className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" className="mt-0.5" checked={understood} onChange={(event) => setUnderstood(event.target.checked)} /><span>أفهم أن تغيير قناة العلبة الرئيسية قد يقطع العلب الفرعية مؤقتًا.</span></label>
@@ -291,12 +414,23 @@ export default function FleetTools({ connection, main }: { connection: RealConne
           <Btn kind="red" onClick={startCampaign} disabled={!canRun}>{busy === 'campaign' ? 'جارٍ الفحص…' : 'ابدأ الفحص عبر القنوات'}</Btn>
           {busy === 'campaign' && <Btn kind="sec" onClick={() => { stopFlag.current = true; }}>إيقاف وإرجاع القناة</Btn>}
         </div>
-        {outcome && busy !== 'campaign' && <div className="rounded-lg bg-slate-900 p-3 text-xs text-slate-200" dir="auto">{outcome.aborted ?? 'اكتمل الفحص.'}</div>}
+        {outcome && busy !== 'campaign' && <div className="rounded-lg bg-slate-900 p-3 text-xs text-slate-200" dir="auto">{outcome.aborted ?? 'اكتمل الفحص.'}{!outcome.untouched && ` — القناة الأصلية: ${outcome.restored ? 'رجعت وتم التحقق منها' : 'لم يتأكد الرجوع! أعدها فورًا'}.`}{!useApply && outcome.runs[0] && !outcome.runs[0].recovered && ' لم يظهر التردد الجديد بعد «موافق»؛ ربما يلزم Apply على جهازك: فعّل خيار Apply أعلاه وأعد المحاولة.'}</div>}
+        {outcome && busy !== 'campaign' && outcome.runs.some((run) => run.recovered) && (
+          <div className="space-y-2 rounded-lg bg-slate-900 p-3 text-xs">
+            <div className="font-semibold">تثبيت قناة بعد الفحص (اختياري)</div>
+            <select className={inp} value={pickChannel} onChange={(event) => setPickChannel(event.target.value)}>
+              <option value="">اختر قناة…</option>
+              {outcome.runs.filter((run) => run.recovered).map((run) => <option key={run.frequencyMHz} value={run.frequencyMHz}>{run.frequencyMHz} MHz</option>)}
+            </select>
+            <Btn kind="red" onClick={pinChannel} disabled={!pickChannel || !!busy || !understood}>تثبيت هذه القناة بدل الأصلية</Btn>
+            {fixMessage && <p className="text-slate-200" dir="auto">{fixMessage}</p>}
+          </div>
+        )}
         {outcome && <RankingView outcome={outcome} />}
       </Card>
 
       <Card className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">التقرير</h3><Btn kind="sec" onClick={copyReport}>{copied ? 'تم النسخ' : 'نسخ التقرير'}</Btn></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">التقرير</h3><div className="flex gap-2"><Btn kind="sec" onClick={shareReport}>مشاركة</Btn><Btn kind="sec" onClick={copyReport}>{copied ? 'تم النسخ' : 'نسخ التقرير'}</Btn></div></div>
         <textarea readOnly dir="auto" value={report} className="h-72 w-full rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-300" />
       </Card>
     </div>
