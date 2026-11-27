@@ -42,6 +42,8 @@ export interface RealConnection {
   getPage: (path: string) => Promise<{ status: number; text: string; contentType: string }>;
   /** Registers ONE form-target path that postForm may write to (never apply/reboot/reset/upgrade style paths). */
   allowWrite: (path: string) => void;
+  /** What the hidden-WebView helper needs to open the device's pages with this session (cookies are copied, never logged). */
+  webSession: () => { baseUrl: string; cookies: string[]; tlsPin: string; username: string; password: string };
   /** POST of a form to a path registered with allowWrite. */
   postForm: (path: string, body: string, contentType: string) => Promise<{ status: number; location: string }>;
   /** GET /apply.cgi — commits the changes staged by postForm. */
@@ -166,6 +168,7 @@ class CookieJar {
   clear() { this.cookies.clear(); }
   has(): boolean { return this.cookies.size > 0; }
   names(): string[] { return [...this.cookies.keys()]; }
+  pairs(): Array<[string, string]> { return [...this.cookies]; }
   header(): string { return [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '); }
   store(setCookies: string[]) {
     for (const line of setCookies) {
@@ -521,6 +524,7 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
           return { status: raw.status, text: raw.text, contentType: headerValue(raw.headers, 'content-type') };
         } catch (error) { throw errorForNetwork(error, input.protocol); }
       },
+      webSession: () => ({ baseUrl, cookies: jar.pairs().map(([name, value]) => `${name}=${value}; Path=/`), tlsPin: input.protocol === 'https' ? tlsPin : '', username: input.username.trim(), password: input.password }),
       allowWrite: (path: string) => {
         const clean = path.split('?')[0];
         if (!/^\/[A-Za-z0-9_\-./]+\.(?:cgi|php|asp)$/i.test(clean) || /apply|discard|reboot|reset|restart|upgrade|firmware|logout|kick|default|cfg|backup|delete|remove|login/i.test(clean)) throw new AirOsError(`لا يُسمح بالكتابة إلى ${clean}.`);

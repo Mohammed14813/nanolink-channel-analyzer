@@ -1,5 +1,6 @@
 import { ActionsUnavailable, DeviceActions } from './campaign';
 import type { RealConnection } from './real';
+import { deviceWebAvailable, runSpeedViaPage, setChannelViaPage } from './deviceWeb';
 
 /**
  * The two device WRITES the campaign needs: change the radio frequency, and start the Speed Test tool.
@@ -42,3 +43,14 @@ export function describeUnit(unit: Pick<RealConnection, 'flavor' | 'family' | 'm
 export function findProfile(unit: Pick<RealConnection, 'flavor' | 'family' | 'model' | 'firmware'>): ActionProfile | null {
   return PROFILES.find((profile) => profile.matches(unit)) ?? null;
 }
+
+/**
+ * The real actions: they drive the device's own Wireless and Speed Test pages in a hidden WebView, exactly like a
+ * person would (choose the frequency + press «Change», fill the tool + press «Run Test»). No endpoint is guessed.
+ */
+export const pageActions: DeviceActions = {
+  get available() { return deviceWebAvailable(); },
+  reason: 'هذه الميزة تعمل داخل تطبيق أندرويد فقط (تحتاج مكوّن الصفحات المدمج).',
+  setFrequency: (main, mhz) => setChannelViaPage(main, mhz),
+  runSpeedTest: (main, target) => runSpeedViaPage(main, target),
+};

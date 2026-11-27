@@ -7,6 +7,7 @@ import { AuthRejected, AirOsSnapshot, CertificateInfo, connectReal, ConnectInput
 import { getPin, savePin } from './pins';
 import { parseMain, signalQuality, StationRow } from './airosView';
 import { readFields } from './fields';
+import type { SpeedResult } from './speedTypes';
 
 export type AuthState = 'unset' | 'checking' | 'ok' | 'bad' | 'unsure' | 'needs-cert' | 'error';
 
@@ -37,6 +38,11 @@ export interface FleetUnit {
   excluded: boolean;
   pendingCert?: PendingCert;
   reading?: UnitReading;
+  /** How the login was proven: directly from the phone, or through the main node's Speed Test tool. */
+  via?: 'direct' | 'tool';
+  usedProtocol?: DeviceProtocol;
+  usedPort?: string;
+  speedSample?: SpeedResult;
 }
 
 export interface CheckContext { protocol: DeviceProtocol; port: string; trustNewCerts: boolean; }
@@ -149,7 +155,8 @@ export function buildReport(units: FleetUnit[], main: MainInfo, when: Date = new
   units.forEach((unit, index) => {
     lines.push(`${index + 1}) ${unit.name} | IP ${unit.ip || '—'} | MAC ${unit.mac || '—'}`);
     if (unit.excluded) { lines.push('   مستبعدة من الفحص.'); lines.push(''); return; }
-    lines.push(`   الدخول: ${AUTH_LABEL[unit.auth].text}${unit.auth === 'ok' ? '' : unit.message ? ` — ${unit.message}` : ''}`);
+    lines.push(`   الدخول: ${AUTH_LABEL[unit.auth].text}${unit.auth === 'ok' ? (unit.via === 'tool' ? ' (عبر أداة Speed Test)' : unit.usedProtocol ? ` (مباشر ${unit.usedProtocol.toUpperCase()}:${unit.usedPort})` : '') : unit.message ? ` — ${unit.message}` : ''}`);
+    unit.speedSample?.values.forEach((value) => lines.push(`   Speed Test: ${value.label} ${value.value}`));
     if (unit.signalDbm !== null) lines.push(`   الإشارة كما تراها العلبة الرئيسية: ${unit.signalDbm} dBm (${signalQuality(unit.signalDbm).label})`);
     if (unit.reading) {
       lines.push(`   الموديل: ${unit.reading.model} | الإصدار: ${unit.reading.firmware}`);

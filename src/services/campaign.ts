@@ -9,25 +9,27 @@
 import { parseMain } from './airosView';
 import type { RealConnection } from './real';
 import type { UnitReading } from './fleet';
+import type { SpeedResult, SpeedTarget } from './speedTypes';
+import { ChannelNotAllowed } from './speedTypes';
 import { readingFrom } from './fleet';
 
-export interface SpeedResult {
-  /** Exactly what the device's speed tool reported, label → value. Nothing is computed or converted. */
-  values: Array<{ label: string; value: string }>;
-}
+export type { SpeedResult, SpeedTarget } from './speedTypes';
 export interface DeviceActions {
-  /** false until the real endpoints are confirmed; the campaign refuses to start then. */
+  /** false when this environment cannot drive the device pages (e.g. not inside the Android app); the campaign refuses to start. */
   available: boolean;
   reason: string;
+  /** Changes the main node's channel. Throws ChannelNotAllowed when the device does not offer the frequency. */
   setFrequency(main: RealConnection, mhz: number): Promise<void>;
-  runSpeedTest(unit: RealConnection): Promise<SpeedResult>;
+  /** Runs the main node's Speed Test tool toward a unit. */
+  runSpeedTest(main: RealConnection, target: SpeedTarget): Promise<SpeedResult>;
 }
 /** Thrown by actions that are not wired to a confirmed device endpoint. Nothing was changed on the device. */
 export class ActionsUnavailable extends Error {
   constructor(message: string) { super(message); this.name = 'ActionsUnavailable'; }
 }
 
-export interface CampaignUnit { key: string; name: string; connection: RealConnection; }
+/** `connection` is optional: a unit may be reachable only through the main node's Speed Test tool. */
+export interface CampaignUnit { key: string; name: string; target: SpeedTarget; connection?: RealConnection; }
 export interface ChannelUnitResult {
   unitKey: string; unitName: string; ok: boolean; error?: string;
   reading?: UnitReading; speed?: SpeedResult;
@@ -59,6 +61,8 @@ export interface CampaignOptions {
   shouldStop?: () => boolean;
   /** How long the units get to come back after a channel change before the campaign rolls back. */
   recoveryTimeoutMs?: number;
+  /** Keep cycling through the channels until stopped (or until a whole pass gets no usable channel). */
+  repeat?: boolean;
   /** Extra wait after the units are back, so the link settles before it is measured. */
   settleMs?: number;
   /** Called with the original channel BEFORE anything is changed (so it can be persisted for crash recovery). */
@@ -126,6 +130,8 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
   // 2) Per-channel loop; the `finally` below restores the original channel whatever happens.
   let changedDevice = false;
   try {
+    do {
+    let recoveredInPass = 0;
     for (const target of channels) {
       if (options.shouldStop?.()) { outcome.aborted = 'أوقفت الاختبار يدويًا.'; break; }
       if (target === original) continue;
@@ -137,6 +143,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
         changedDevice = true;
       } catch (error) {
         if (error instanceof ActionsUnavailable) { run.error = error.message; outcome.aborted = error.message; break; }
+        if (error instanceof ChannelNotAllowed) { run.error = error.message; progress(error.message); continue; } // nothing changed: skip to the next channel
         run.error = `فشل تغيير التردد: ${error instanceof Error ? error.message : String(error)}`;
         // The write may or may not have been applied: check before deciding whether a rollback is needed.
         if ((await currentFrequency()) !== original) changedDevice = true;
@@ -156,8 +163,10 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
         progress(`فحص ${unit.name} على ${target} MHz…`);
         const result: ChannelUnitResult = { unitKey: unit.key, unitName: unit.name, ok: false };
         try {
-          result.reading = readingFrom(await unit.connection.readStatus());
-          result.speed = await actions.runSpeedTest(unit.connection);
+          if (unit.connection) { // optional extra reading when the phone can reach the unit directly
+            try { result.reading = readingFrom(await unit.connection.readStatus()); } catch { /* the Speed Test below is what counts */ }
+          }
+          result.speed = await actions.runSpeedTest(main, unit.target);
           result.ok = true;
         } catch (error) {
           result.error = error instanceof Error ? error.message : String(error);
@@ -166,7 +175,10 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignOut
         update();
       }
       options.onChannelDone?.(run);
+      recoveredInPass += 1;
     }
+    if (!outcome.aborted && recoveredInPass === 0) outcome.aborted = 'لم تنجح أي قناة في هذه الدورة؛ توقف التكرار.';
+    } while (options.repeat && !outcome.aborted && !options.shouldStop?.());
   } finally {
     if (changedDevice) {
       outcome.untouched = false;

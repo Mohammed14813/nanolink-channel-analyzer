@@ -7,6 +7,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AirOsHttpPlugin.class);
+        registerPlugin(DeviceWebPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

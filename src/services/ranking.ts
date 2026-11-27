@@ -3,8 +3,8 @@
 // quality (signal, CCQ, TX/RX) read from the unit. Nothing is estimated for a channel that was not measured.
 import type { CampaignOutcome, ChannelUnitResult } from './campaign';
 
-export interface Metrics { signal: number | null; ccq: number | null; tx: number | null; rx: number | null; down: number | null; up: number | null; }
-export interface RankedChannel { frequencyMHz: number; score: number; metrics: Metrics; basis: 'speed' | 'link'; }
+export interface Metrics { signal: number | null; ccq: number | null; tx: number | null; rx: number | null; down: number | null; up: number | null; total: number | null; }
+export interface RankedChannel { frequencyMHz: number; score: number; metrics: Metrics; basis: 'speed' | 'link'; samples: number; }
 export interface UnitRanking { unitKey: string; unitName: string; ranked: RankedChannel[]; }
 export interface SharedBest { frequencyMHz: number; worstRank: number; averageRank: number; }
 
@@ -19,10 +19,10 @@ export function metricsOf(unit: ChannelUnitResult): Metrics {
   return {
     signal: signal !== null && signal >= -130 && signal <= 0 ? signal : null,
     ccq: field(/^CCQ$/), tx: field(/TX/), rx: field(/RX/),
-    down: spd(/down|download|تنزيل/i), up: spd(/(^|\W)up|upload|رفع/i),
+    down: spd(/^rx|down|download|تنزيل/i), up: spd(/^tx|(^|\W)up|upload|رفع/i), total: spd(/^total/i),
   };
 }
-const speedScore = (m: Metrics) => (m.down ?? 0) + (m.up ?? 0);
+const speedScore = (m: Metrics) => m.total ?? (m.down ?? 0) + (m.up ?? 0);
 const linkScore = (m: Metrics) => (m.signal ?? -100) + 100 + (m.ccq ?? 0) * 0.3 + ((m.tx ?? 0) + (m.rx ?? 0)) * 0.05;
 
 export function rankUnits(outcome: CampaignOutcome): UnitRanking[] {
@@ -33,10 +33,15 @@ export function rankUnits(outcome: CampaignOutcome): UnitRanking[] {
     entry.items.push({ f: run.frequencyMHz, m: metricsOf(unit) });
     perUnit.set(unit.unitKey, entry);
   }
+  const avg = (values: Array<number | null>): number | null => { const v = values.filter((x): x is number => x !== null); return v.length ? +(v.reduce((a, b) => a + b, 0) / v.length).toFixed(2) : null; };
   return [...perUnit].map(([unitKey, { name, items }]) => {
-    const useSpeed = items.length > 0 && items.every((item) => item.m.down !== null || item.m.up !== null);
-    const ranked = items
-      .map((item) => ({ frequencyMHz: item.f, metrics: item.m, basis: useSpeed ? 'speed' as const : 'link' as const, score: +(useSpeed ? speedScore(item.m) : linkScore(item.m)).toFixed(1) }))
+    // repeated passes over the same channel are averaged
+    const byChannel = new Map<number, Metrics[]>();
+    items.forEach((item) => byChannel.set(item.f, [...(byChannel.get(item.f) ?? []), item.m]));
+    const merged = [...byChannel].map(([f, list]) => ({ f, samples: list.length, m: { signal: avg(list.map((x) => x.signal)), ccq: avg(list.map((x) => x.ccq)), tx: avg(list.map((x) => x.tx)), rx: avg(list.map((x) => x.rx)), down: avg(list.map((x) => x.down)), up: avg(list.map((x) => x.up)), total: avg(list.map((x) => x.total)) } as Metrics }));
+    const useSpeed = merged.length > 0 && merged.every((item) => item.m.total !== null || item.m.down !== null || item.m.up !== null);
+    const ranked = merged
+      .map((item) => ({ frequencyMHz: item.f, metrics: item.m, samples: item.samples, basis: useSpeed ? 'speed' as const : 'link' as const, score: +(useSpeed ? speedScore(item.m) : linkScore(item.m)).toFixed(1) }))
       .sort((a, b) => b.score - a.score);
     return { unitKey, unitName: name, ranked };
   });
