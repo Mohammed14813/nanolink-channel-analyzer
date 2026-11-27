@@ -159,7 +159,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     for (const [label, conn] of targets) {
       setProgress(`قراءة صفحات ${label}…`);
       try { results.push(await discoverPaths(conn, label)); }
-      catch (error) { results.push({ label, indexStatus: 0, links: [], pages: [], forms: [], controls: [], scriptHints: [], notes: [error instanceof Error ? error.message : String(error)] }); }
+      catch (error) { results.push({ label, indexStatus: 0, links: [], pages: [], forms: [], controls: [], scriptHints: [], code: [], notes: [error instanceof Error ? error.message : String(error)] }); }
     }
     return results;
   }

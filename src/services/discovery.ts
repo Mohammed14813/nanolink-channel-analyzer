@@ -4,7 +4,7 @@
 import type { RealConnection } from './real';
 
 export interface FormInfo { page: string; action: string; method: string; fields: Array<{ name: string; type: string; value?: string }>; selects: Array<{ name: string; options: string[] }>; }
-export interface DiscoveryResult { label: string; indexStatus: number; links: string[]; pages: Array<{ path: string; status: number }>; forms: FormInfo[]; controls: Array<{ path: string; items: string[] }>; scriptHints: string[]; notes: string[]; }
+export interface DiscoveryResult { label: string; indexStatus: number; links: string[]; pages: Array<{ path: string; status: number }>; forms: FormInfo[]; controls: Array<{ path: string; items: string[] }>; scriptHints: string[]; code: Array<{ source: string; text: string }>; notes: string[]; }
 
 const INTEREST = /wireless|wlan|wifi|speed|ping|tool|ptest|link|channel|radio|config/i;
 /** Pages that CHANGE the device when merely opened (apply.cgi commits pending config). Never fetched. */
@@ -69,6 +69,25 @@ async function scanScripts(connection: RealConnection, page: string, html: strin
     try { const response = await connection.getPage(src); if (response.status === 200) sources.push([src, response.text.slice(0, 400_000)]); } catch { /* skip unreadable script */ }
   }
   void html;
+  // Static device scripts only (never inline page scripts: those can carry server-rendered settings/secrets).
+  const squash = (text: string) => text.replace(/\s+/g, ' ');
+  const around = (text: string, pattern: RegExp, radius: number, max: number): string[] => {
+    const spans: Array<[number, number]> = [];
+    for (const m of text.matchAll(pattern)) {
+      const at = m.index ?? 0; const a = Math.max(0, at - radius); const b = Math.min(text.length, at + radius);
+      const last = spans[spans.length - 1];
+      if (last && a <= last[1]) last[1] = b; else spans.push([a, b]);
+      if (spans.length >= max) break;
+    }
+    return spans.map(([a, b]) => squash(text.slice(a, b)));
+  };
+  for (const [name, text] of sources.slice(1)) {
+    if (/sptest/i.test(name)) result.code.push({ source: name, text: squash(text).slice(0, 30_000) });
+    else if (/link|wireless|util|index/i.test(name) || /link|wireless/i.test(page)) {
+      const hits = around(text, /chan_freq|chanbw|extchannel|ieee_mode|channel_scan_list|apply|discard|\.submit\(/g, 500, 8);
+      if (hits.length) result.code.push({ source: name, text: hits.join(' ⟪…⟫ ').slice(0, 9_000) });
+    }
+  }
   const hints = new Set(result.scriptHints);
   for (const [name, text] of sources) {
     for (const m of text.matchAll(JS_URL)) hints.add(`${name}: ${m[1]}`);
@@ -78,7 +97,7 @@ async function scanScripts(connection: RealConnection, page: string, html: strin
 }
 
 export async function discoverPaths(connection: RealConnection, label: string): Promise<DiscoveryResult> {
-  const result: DiscoveryResult = { label, indexStatus: 0, links: [], pages: [], forms: [], controls: [], scriptHints: [], notes: [] };
+  const result: DiscoveryResult = { label, indexStatus: 0, links: [], pages: [], forms: [], controls: [], scriptHints: [], code: [], notes: [] };
   const parser = new DOMParser();
   const index = await connection.getPage('/index.cgi');
   result.indexStatus = index.status;
@@ -119,6 +138,7 @@ export function discoveryReport(results: DiscoveryResult[]): string {
     });
     r.controls.forEach((c) => lines.push(`عناصر ${c.path}: ${c.items.join(' | ') || '—'}`));
     r.scriptHints.forEach((h) => lines.push(`سكربت: ${h}`));
+    r.code.forEach((c) => lines.push('', `### كود ${c.source}`, c.text));
     r.notes.forEach((n) => lines.push(`ملاحظة: ${n}`));
   }
   return lines.join('\n');

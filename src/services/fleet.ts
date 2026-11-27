@@ -50,7 +50,8 @@ export interface CheckOutcome {
 
 export function unitFromStation(station: StationRow): FleetUnit {
   const mac = station.mac.value ?? '';
-  const ip = station.ip.value ?? '';
+  const rawIp = station.ip.value ?? '';
+  const ip = rawIp === '0.0.0.0' ? '' : rawIp; // the main node reports 0.0.0.0/unknown for stations it has not seen an IP from
   const name = station.name.value ?? '';
   return {
     key: mac || ip || name || `unit-${Math.random().toString(16).slice(2, 8)}`,

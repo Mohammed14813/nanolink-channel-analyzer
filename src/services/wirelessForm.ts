@@ -14,8 +14,10 @@ export interface WirelessForm {
   /** frequency (MHz) → option value the device itself uses */
   options: Map<number, string>;
   currentMHz: number | null;
+  /** Named selects with no <option> in the HTML: the page fills them with JavaScript, so the HTML state is incomplete. */
+  emptySelects: string[];
 }
-const FREQ_NAME = /^(freq|frequency|centerfreq|center_freq|freqmhz|freq_mhz|chfreq|channel_freq)$/i;
+const FREQ_NAME = /^(freq|frequency|centerfreq|center_freq|freqmhz|freq_mhz|chfreq|channel_freq|chan_freq)$/i;
 const PAGE_HINT = /wireless|wlan|link|radio|config/i;
 
 const mhzIn = (text: string): number | null => { const m = /(?:^|\D)(2[3-9]\d\d|[3-6]\d{3}|7[01]\d\d)(?:\D|$)/.exec(text); return m ? Number(m[1]) : null; };
@@ -71,7 +73,8 @@ export async function learnWirelessForm(conn: RealConnection): Promise<WirelessF
       });
       const currentValue = pairs.find(([n]) => n === freqField)?.[1] ?? '';
       const currentMHz = [...options].find(([, v]) => v === currentValue)?.[0] ?? mhzIn(currentValue);
-      return { page, action: form.getAttribute('action') || page, enctype: (form.getAttribute('enctype') || 'application/x-www-form-urlencoded').toLowerCase(), pairs, freqField, options, currentMHz };
+      const emptySelects = [...form.querySelectorAll('select')].filter((el) => el.getAttribute('name') && el.querySelectorAll('option').length === 0).map((el) => el.getAttribute('name') as string);
+      return { emptySelects, page, action: form.getAttribute('action') || page, enctype: (form.getAttribute('enctype') || 'application/x-www-form-urlencoded').toLowerCase(), pairs, freqField, options, currentMHz };
     }
   }
   throw new Error(`لم أجد نموذج Wireless فيه حقل تردد معروف. الصفحات المقروءة: ${candidates.join('، ') || '—'}. أسماء الحقول التي رأيتها: ${[...new Set(seen)].slice(0, 40).join('، ') || '—'}.`);
@@ -82,6 +85,7 @@ export async function sanityProblem(conn: RealConnection, form: WirelessForm): P
   const status = parseMain((await conn.readStatus()).status);
   if (status.frequencyMHz.value === null) return 'تعذر قراءة التردد الحقيقي من status.cgi للمقارنة.';
   if (form.currentMHz !== status.frequencyMHz.value) return `التردد في النموذج (${form.currentMHz ?? '—'}) لا يطابق التردد الحقيقي (${status.frequencyMHz.value}). الصفحة تملأ قيمها بجافاسكربت على الأرجح، فلن يُرسل النموذج حتى لا تُمسح إعدادات.`;
+  if (form.emptySelects.length) return `هذه الصفحة تملأ بعض حقولها بجافاسكربت (${form.emptySelects.slice(0, 6).join('، ')}). قراءة HTML وحدها لا تعطي حالة النموذج كاملة (وكذلك خانات الاختيار)، وإعادة إرساله قد تغيّر إعدادات أخرى. لن يُرسل شيء.`;
   if (form.pairs.length < 3) return 'النموذج فيه حقول قليلة جدًا؛ غالبًا قُرئ ناقصًا.';
   return null;
 }

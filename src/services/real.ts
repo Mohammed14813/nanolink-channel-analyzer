@@ -508,7 +508,15 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
             if (raw.status === 304) raw = await send(cacheBuster(path), { ajax: false });
             return raw;
           };
-          let raw = await fetchPage();
+          let raw: RawResponse | null = null;
+          for (let attempt = 1; attempt <= 3 && raw === null; attempt += 1) {
+            try { raw = await fetchPage(); }
+            catch (error) { // the loco M5 web server is slow: retry timeouts, fail on anything else
+              if (attempt === 3 || !/timeout|timed out/i.test(error instanceof Error ? error.message : String(error))) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+            }
+          }
+          if (raw === null) throw new AirOsError('لم يرد الجهاز.');
           if (raw.status === 200 && LOGIN_FORM.test(raw.text) && !/login/i.test(path)) { await establish(); raw = await fetchPage(); }
           return { status: raw.status, text: raw.text, contentType: headerValue(raw.headers, 'content-type') };
         } catch (error) { throw errorForNetwork(error, input.protocol); }
