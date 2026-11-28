@@ -10,6 +10,8 @@ import { formatFingerprint } from '../services/pins';
 import { learnWirelessForm, sanityProblem } from '../services/wirelessForm';
 import { discoverPaths, discoveryReport } from '../services/discovery';
 import { buildRankingReport, rankUnits, sharedBest } from '../services/ranking';
+import { buildCampaignCsv } from '../services/campaignCsv';
+import { saveCsvFile } from '../services/csvExport';
 
 const PENDING_KEY = 'nanolink.pendingRestore';
 function readPending(): { mhz: number; at: string } | null {
@@ -46,12 +48,13 @@ export default function FleetTools({ connection, main }: { connection: RealConne
   const [windowMHz, setWindowMHz] = useState('100');
   const [stepMHz, setStepMHz] = useState('20');
   const [copied, setCopied] = useState(false);
+  const [csvMessage, setCsvMessage] = useState('');
   const [discovery, setDiscovery] = useState('');
   const [deviceChannels, setDeviceChannels] = useState<number[] | null>(null);
   const [learnError, setLearnError] = useState('');
   const [settleSec, setSettleSec] = useState('10');
   const [skipDfs, setSkipDfs] = useState(true);
-  const [repeat, setRepeat] = useState(true); // cycle through the channels until «stop»
+  const [repeat, setRepeat] = useState(false); // one automatic pass by default; repeat is optional
   const [pending, setPending] = useState<{ mhz: number; at: string } | null>(() => readPending());
   const [fixMessage, setFixMessage] = useState('');
   const [pickChannel, setPickChannel] = useState('');
@@ -253,22 +256,39 @@ export default function FleetTools({ connection, main }: { connection: RealConne
     stopFlag.current = false;
     setBusy('campaign');
     setOutcome(null);
+    setCsvMessage('');
     let wake: { release?: () => Promise<void> } | null = null;
     try { wake = (await (navigator as unknown as { wakeLock?: { request: (t: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock?.request('screen')) ?? null; } catch { /* not supported */ }
     try {
+      let scanChannels = channels;
+      if (!manualChannels.length) {
+        setLearnError('');
+        setProgress('قراءة القنوات المسموح بها من الجهاز…');
+        const available = await readChannelOptions(connection);
+        setDeviceChannels(available);
+        const centre = main.frequencyMHz.value;
+        const span = Number(windowMHz);
+        scanChannels = available.filter((frequency) => centre !== null && frequency !== centre && Math.abs(frequency - centre) <= span && !(skipDfs && isDfs(frequency)));
+        if (!scanChannels.length) {
+          setLearnError('لم يعثر الجهاز على قنوات مسموح بها ضمن النافذة الحالية. زِد النافذة أو أدخل قنوات يدويًا.');
+          return;
+        }
+      }
       const result = await runCampaign({
         main: connection,
         units: validUnits.map((unit) => ({
           key: unit.key, name: unit.name, connection: connections.current.get(unit.key),
           target: { ip: unit.ip, username: unit.username.trim(), password: unit.password, port: unit.usedPort ?? (unitProtocol === 'https' ? unitPort.trim() : '80') },
         })),
-        channels, actions: activeActions, onProgress: setProgress, onUpdate: setOutcome,
+        channels: scanChannels, actions: activeActions, onProgress: setProgress, onUpdate: setOutcome,
         repeat, settleMs: Math.max(0, Number(settleSec) || 0) * 1000,
         onOriginal: (mhz) => { const value = { mhz, at: new Date().toISOString() }; writePending(value); setPending(value); },
         onSettledSafe: () => { writePending(null); setPending(null); },
         onChannelDone: (run) => setProgress(`اكتمل فحص ${run.frequencyMHz} MHz على كل العلب.`), shouldStop: () => stopFlag.current,
       });
       setOutcome(result);
+    } catch (error) {
+      setLearnError(error instanceof Error ? error.message : String(error));
     } finally { try { await wake?.release?.(); } catch { /* ignore */ } setBusy(''); setProgress(''); }
   }
 
@@ -279,6 +299,17 @@ export default function FleetTools({ connection, main }: { connection: RealConne
   async function copyReport() {
     try { await navigator.clipboard.writeText(report); setCopied(true); window.setTimeout(() => setCopied(false), 2000); }
     catch { /* the text stays selectable in the box below */ }
+  }
+
+  async function exportCsv() {
+    if (!outcome) return;
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const location = await saveCsvFile(`nanolink-channel-report-${stamp}.csv`, buildCampaignCsv(outcome));
+      setCsvMessage(location.startsWith('تم تنزيل') ? location : `تم حفظ CSV في: ${location}`);
+    } catch (error) {
+      setCsvMessage(`تعذر حفظ CSV: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   const checked = units.filter((unit) => unit.auth !== 'unset' || unit.excluded);
@@ -398,7 +429,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
         {!activeActions.available && <div className="rounded-lg bg-amber-500/10 p-3 text-xs text-amber-100" dir="auto">{activeActions.reason}</div>}
         <p className="text-xs text-slate-400">الخطوات: حفظ القناة الأصلية ← اختيار القناة في صفحة Wireless والضغط على «Change» (بدون Apply) ← انتظار عودة العلب واستقرار الرابط ← تشغيل أداة Speed Test على كل علبة صحيحة وعرض النتيجة ← القناة التالية ← إرجاع القناة الأصلية والتحقق منها دائمًا، حتى عند الفشل أو الإيقاف.</p>
         <div className="space-y-2 rounded-lg bg-slate-900 p-3 text-xs text-slate-300">
-          <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={repeat} onChange={(event) => setRepeat(event.target.checked)} /><span>كرّر الدورة على القنوات حتى أضغط «إيقاف» (تُحسب أرقام كل قناة بمتوسط المرات).</span></label>
+          <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={repeat} onChange={(event) => setRepeat(event.target.checked)} /><span>كرّر الدورة على القنوات حتى أضغط «إيقاف» (اختياري؛ الافتراضي دورة واحدة).</span></label>
           <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={skipDfs} onChange={(event) => setSkipDfs(event.target.checked)} /><span>تخطّي قنوات DFS (5250–5725 MHz): تحتاج فحص رادار وقد تتأخر العودة أو تُترك فجأة.</span></label>
           <Field label="انتظار استقرار الرابط بعد كل قناة (ثوانٍ)"><input className={inp} dir="ltr" inputMode="numeric" value={settleSec} onChange={(event) => setSettleSec(event.target.value)} /></Field>
         </div>
@@ -409,7 +440,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
         <p className="text-xs text-slate-400" dir="ltr">{manualChannels.length ? 'يدوي' : 'تلقائي'}: {channels.length ? channels.join(', ') : '—'} MHz</p>
         <div className="space-y-2 rounded-lg bg-slate-900 p-3">
           <Btn kind="sec" onClick={loadDeviceChannels} disabled={!!busy || !activeActions.available}>{busy === 'learn' ? 'جارٍ القراءة…' : 'قراءة القنوات المتاحة من الجهاز'}</Btn>
-          <p className="text-xs text-slate-400">اختياري: يفتح صفحة Wireless في الجهاز ويقرأ قائمة قنواته (حسب دولته وموديله). بعدها تُؤخذ قنوات الفحص التلقائي منها. بدونه يجرّب التطبيق قنوات النافذة، وما لا يوجد في قائمة الجهاز يُتخطّى دون تغيير شيء.</p>
+          <p className="text-xs text-slate-400">يقرأ التطبيق قائمة القنوات المسموح بها تلقائيًا عند بدء الفحص؛ هذا الزر لعرض القائمة الآن. يجرّب تلقائيًا القنوات المتاحة داخل النافذة، ويمكنك إدخال قنوات يدويًا بدلًا منها.</p>
           {deviceChannels && <p className="text-xs text-emerald-300" dir="ltr">{deviceChannels.length} قناة: {deviceChannels.join(', ')}</p>}
           {learnError && <p className="text-xs text-red-300" dir="auto">{learnError}</p>}
         </div>
@@ -432,7 +463,7 @@ export default function FleetTools({ connection, main }: { connection: RealConne
         <Field label="أو حدّد القنوات يدويًا (يلغي التلقائي)"><input className={inp} dir="ltr" placeholder="5640, 5660, 5680" value={channelsText} onChange={(event) => setChannelsText(event.target.value)} /></Field>
         <label className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" className="mt-0.5" checked={understood} onChange={(event) => setUnderstood(event.target.checked)} /><span>أفهم أن تغيير قناة العلبة الرئيسية قد يقطع العلب الفرعية مؤقتًا.</span></label>
         <div className="flex flex-wrap gap-2">
-          <Btn kind="red" onClick={startCampaign} disabled={!canRun}>{busy === 'campaign' ? 'جارٍ الفحص…' : 'ابدأ الفحص عبر القنوات'}</Btn>
+          <Btn kind="red" onClick={startCampaign} disabled={!canRun}>{busy === 'campaign' ? 'جارٍ الفحص…' : repeat ? 'ابدأ الفحص المتكرر' : 'ابدأ الفحص التلقائي (دورة واحدة)'}</Btn>
           {busy === 'campaign' && <Btn kind="sec" onClick={() => { stopFlag.current = true; }}>إيقاف وإرجاع القناة</Btn>}
         </div>
         {outcome && busy !== 'campaign' && <div className="rounded-lg bg-slate-900 p-3 text-xs text-slate-200" dir="auto">{outcome.aborted ?? 'اكتمل الفحص.'}{!outcome.untouched && ` — القناة الأصلية: ${outcome.restored ? 'رجعت وتم التحقق منها' : 'لم يتأكد الرجوع! أعدها فورًا'}.`}{outcome.runs.some((run) => run.error) && ` — ملاحظات: ${outcome.runs.filter((run) => run.error).map((run) => `${run.frequencyMHz}: ${run.error}`).join(' | ')}`}</div>}
@@ -451,7 +482,8 @@ export default function FleetTools({ connection, main }: { connection: RealConne
       </Card>
 
       <Card className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">التقرير</h3><div className="flex gap-2"><Btn kind="sec" onClick={shareReport}>مشاركة</Btn><Btn kind="sec" onClick={copyReport}>{copied ? 'تم النسخ' : 'نسخ التقرير'}</Btn></div></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">التقرير</h3><div className="flex flex-wrap gap-2"><Btn kind="sec" onClick={shareReport}>مشاركة</Btn><Btn kind="sec" onClick={copyReport}>{copied ? 'تم النسخ' : 'نسخ التقرير'}</Btn><Btn kind="sec" onClick={exportCsv} disabled={!outcome || busy === 'campaign'}>تصدير CSV</Btn></div></div>
+        {csvMessage && <p className="text-xs text-emerald-300" dir="auto">{csvMessage}</p>}
         <textarea readOnly dir="auto" value={report} className="h-72 w-full rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-300" />
       </Card>
     </div>

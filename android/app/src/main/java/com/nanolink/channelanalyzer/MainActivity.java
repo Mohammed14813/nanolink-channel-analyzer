@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AirOsHttpPlugin.class);
         registerPlugin(DeviceWebPlugin.class);
+        registerPlugin(CsvExportPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }
