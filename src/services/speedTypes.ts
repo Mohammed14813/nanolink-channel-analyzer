@@ -8,7 +8,7 @@ export interface SpeedTarget { ip: string; username: string; password: string; p
 export class ChannelNotAllowed extends Error {
   constructor(message: string) { super(message); this.name = 'ChannelNotAllowed'; }
 }
-/** kind: credentials = the tool said the login was refused; unreachable = it could not reach the unit; other = anything else. */
+/** kind: timeout = no result and no error within the allowed time; stopped = the user pressed stop; credentials = the tool said the login was refused; unreachable = it could not reach the unit; other = anything else. */
 export class SpeedTestError extends Error {
-  constructor(readonly kind: 'credentials' | 'unreachable' | 'other', message: string) { super(message); this.name = 'SpeedTestError'; }
+  constructor(readonly kind: 'credentials' | 'unreachable' | 'timeout' | 'stopped' | 'other', message: string) { super(message); this.name = 'SpeedTestError'; }
 }

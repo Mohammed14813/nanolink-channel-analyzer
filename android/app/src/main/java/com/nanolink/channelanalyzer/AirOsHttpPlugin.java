@@ -16,13 +16,6 @@ import java.util.Map;
 @CapacitorPlugin(name = "AirOsHttp")
 public class AirOsHttpPlugin extends Plugin {
 
-    /** Optional per-call timeouts from the app (bounded), so a unit that is not reachable fails fast. */
-    private static int timeout(PluginCall call, String name, int fallback) {
-        Integer value = call.getInt(name, fallback);
-        int ms = value == null ? fallback : value;
-        return Math.max(1000, Math.min(30000, ms));
-    }
-
     @PluginMethod
     public void probeCertificate(PluginCall call) {
         try {
@@ -30,8 +23,7 @@ public class AirOsHttpPlugin extends Plugin {
             AirOsHttpCore.requirePrivateLanHttps(url);
             int port = url.getPort() == -1 ? 443 : url.getPort();
             // TLS handshake only; no HTTP request is made and no credentials are involved.
-            X509Certificate leaf = AirOsHttpCore.fetchLeafCertificate(url.getHost(), port,
-                timeout(call, "connectTimeoutMs", AirOsHttpCore.CONNECT_TIMEOUT_MS), timeout(call, "readTimeoutMs", AirOsHttpCore.READ_TIMEOUT_MS));
+            X509Certificate leaf = AirOsHttpCore.fetchLeafCertificate(url.getHost(), port);
             JSObject result = new JSObject();
             result.put("sha256", AirOsHttpCore.sha256Fingerprint(leaf));
             result.put("subject", leaf.getSubjectX500Principal().getName());
@@ -41,6 +33,12 @@ public class AirOsHttpPlugin extends Plugin {
         } catch (Exception error) {
             call.reject(AirOsHttpCore.safeMessage(error), error);
         }
+    }
+
+    @PluginMethod
+    public void setTimeouts(PluginCall call) {
+        AirOsHttpCore.setTimeouts(call.getInt("connectMs", 7000), call.getInt("readMs", 10000));
+        call.resolve();
     }
 
     @PluginMethod
@@ -58,9 +56,7 @@ public class AirOsHttpPlugin extends Plugin {
                 call.getString("method", "GET"),
                 headers,
                 call.getString("data", null),
-                call.getString("tlsPin", ""),
-                timeout(call, "connectTimeoutMs", AirOsHttpCore.CONNECT_TIMEOUT_MS),
-                timeout(call, "readTimeoutMs", AirOsHttpCore.READ_TIMEOUT_MS)
+                call.getString("tlsPin", "")
             );
             JSObject responseHeaders = new JSObject();
             for (Map.Entry<String, String> header : response.headers.entrySet()) responseHeaders.put(header.getKey(), header.getValue());

@@ -45,6 +45,14 @@ import javax.net.ssl.X509TrustManager;
 final class AirOsHttpCore {
     static final int CONNECT_TIMEOUT_MS = 7000;
     static final int READ_TIMEOUT_MS = 10000;
+    private static volatile int connectTimeoutMs = CONNECT_TIMEOUT_MS;
+    private static volatile int readTimeoutMs = READ_TIMEOUT_MS;
+
+    /** Lets the UI wait longer for slow devices (bounded: connect 3-15 s, read 5-120 s). */
+    static void setTimeouts(int connectMs, int readMs) {
+        connectTimeoutMs = Math.max(3000, Math.min(15000, connectMs));
+        readTimeoutMs = Math.max(5000, Math.min(120000, readMs));
+    }
     static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     static final int MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -72,21 +80,13 @@ final class AirOsHttpCore {
     /* ───────────── request ───────────── */
 
     static Response execute(String urlText, String method, Map<String, String> headers, String data, String tlsPin) throws Exception {
-        return execute(urlText, method, headers, data, tlsPin, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
-    }
-
-    static Response execute(String urlText, String method, Map<String, String> headers, String data, String tlsPin, int connectMs, int readMs) throws Exception {
         URL url = new URL(urlText);
         requirePrivateLan(url);
-        return executeUnchecked(url, method, headers, data, tlsPin, connectMs, readMs);
+        return executeUnchecked(url, method, headers, data, tlsPin);
     }
 
     /** Same as {@link #execute} without the LAN-address rule; package-private so tests can use 127.0.0.1. */
     static Response executeUnchecked(URL url, String methodName, Map<String, String> headers, String data, String tlsPin) throws Exception {
-        return executeUnchecked(url, methodName, headers, data, tlsPin, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
-    }
-
-    static Response executeUnchecked(URL url, String methodName, Map<String, String> headers, String data, String tlsPin, int connectMs, int readMs) throws Exception {
         String method = methodName == null ? "GET" : methodName.toUpperCase(Locale.ROOT);
         if (!method.equals("GET") && !method.equals("POST")) throw new IllegalArgumentException("Only GET and POST requests are permitted.");
         HttpURLConnection connection;
@@ -102,8 +102,8 @@ final class AirOsHttpCore {
             throw new IllegalArgumentException("Only HTTP and HTTPS are supported.");
         }
         try {
-            connection.setConnectTimeout(connectMs);
-            connection.setReadTimeout(readMs);
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(readTimeoutMs);
             // The device itself may answer 304; the app never sends validators, and nothing may be cached.
             connection.setUseCaches(false);
             connection.setDefaultUseCaches(false);
@@ -198,10 +198,6 @@ final class AirOsHttpCore {
      * sent, so no data of any kind leaves the app toward a server that has not been approved yet.
      */
     static X509Certificate fetchLeafCertificate(String host, int port) throws Exception {
-        return fetchLeafCertificate(host, port, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
-    }
-
-    static X509Certificate fetchLeafCertificate(String host, int port, int connectMs, int readMs) throws Exception {
         final X509Certificate[][] captured = new X509Certificate[1][];
         X509TrustManager capture = new X509TrustManager() {
             @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
@@ -214,8 +210,8 @@ final class AirOsHttpCore {
         context.init(null, new TrustManager[] { capture }, new SecureRandom());
         SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket();
         try {
-            socket.connect(new InetSocketAddress(host, port), connectMs);
-            socket.setSoTimeout(readMs);
+            socket.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            socket.setSoTimeout(readTimeoutMs);
             socket.startHandshake();
         } finally {
             try { socket.close(); } catch (IOException ignored) { /* nothing to recover */ }

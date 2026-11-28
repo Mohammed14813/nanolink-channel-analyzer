@@ -96,7 +96,7 @@ export function readingFrom(snapshot: AirOsSnapshot): UnitReading {
 export async function checkUnit(unit: FleetUnit, ctx: CheckContext, approvedPin = ''): Promise<CheckOutcome> {
   if (!unit.ip) return { auth: 'error', message: 'لا يوجد IP لهذه العلبة في قائمة المحطات، فلا يمكن فحصها.' };
   if (!unit.username.trim() || !unit.password) return { auth: 'unset', message: 'لم تُدخل اليوزر أو الباسورد.' };
-  const input: ConnectInput = { ip: unit.ip, username: unit.username.trim(), password: unit.password, protocol: ctx.protocol, port: ctx.port, quick: true };
+  const input: ConnectInput = { ip: unit.ip, username: unit.username.trim(), password: unit.password, protocol: ctx.protocol, port: ctx.port };
   try {
     let pin = '';
     if (ctx.protocol === 'https') {

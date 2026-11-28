@@ -9,8 +9,6 @@ export interface ConnectInput {
   password: string;
   protocol: DeviceProtocol;
   port: string;
-  /** Short network timeouts: for probing units that may not be reachable from the phone. */
-  quick?: boolean;
 }
 export interface CertificateInfo {
   sha256: string;
@@ -60,12 +58,18 @@ interface NativeResponse {
   setCookies?: string[];
 }
 interface AirOsNativePlugin {
-  probeCertificate(options: { url: string; connectTimeoutMs?: number; readTimeoutMs?: number }): Promise<CertificateInfo>;
-  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string; connectTimeoutMs?: number; readTimeoutMs?: number }): Promise<NativeResponse>;
+  probeCertificate(options: { url: string }): Promise<CertificateInfo>;
+  request(options: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; data?: string; tlsPin?: string }): Promise<NativeResponse>;
+  setTimeouts(options: { connectMs: number; readMs: number }): Promise<void>;
 }
 const AirOsHttp = registerPlugin<AirOsNativePlugin>('AirOsHttp');
-/** Short timeouts for probing a unit that may be unreachable from the phone: fail in seconds, not half a minute. */
-const QUICK_TIMEOUTS = { connectTimeoutMs: 3000, readTimeoutMs: 6000 };
+
+/** How long the phone waits for the device (connect ≤ 15 s, read = the given value). Slow loco M5 units need more than the 10 s default. */
+export async function applyNetworkTimeouts(readSeconds: number): Promise<void> {
+  const read = Math.min(120, Math.max(5, Math.round(readSeconds)));
+  try { await AirOsHttp.setTimeouts({ connectMs: Math.min(15, read) * 1000, readMs: read * 1000 }); }
+  catch { /* older native build or not inside the app: defaults stay */ }
+}
 
 /* ───────────────────────── errors ───────────────────────── */
 
@@ -82,8 +86,6 @@ export class AuthRejected extends AirOsError {
 }
 /** The session cookie / CSRF token is missing or no longer accepted. */
 class SessionExpired extends AirOsError {}
-/** The device answered with an empty body (e.g. HTTP 204). Behaves like a plain AirOsError everywhere except readStatus, which re-logs in. */
-class EmptyAnswer extends AirOsError {}
 /** This firmware does not implement the endpoint used by the attempted login style. */
 class FlavorUnsupported extends AirOsError {}
 
@@ -210,7 +212,8 @@ function errorForNetwork(error: unknown, protocol: DeviceProtocol): Error {
   if (/ConnectException|ECONNREFUSED|Connection refused/i.test(raw)) return new Error(`تم الوصول إلى الشبكة لكن المنفذ ${protocol === 'https' ? '443/HTTPS' : '80/HTTP'} يرفض الاتصال. تحقق من منفذ الإدارة والبروتوكول.`);
   if (/SocketTimeoutException|timeout|timed out/i.test(raw)) {
     const stage = requestContext ? ` أثناء طلب ${requestContext}` : '';
-    return new Error(`انتهت المهلة${stage}. العلبة لم ترد في الوقت المحدد؛ تحقق من الإشارة ومن أن واجهة الإدارة لا تنشغل بمستخدم آخر.`);
+    const detail = raw.replace(/^\[[^\]]*\]\s*/, '').slice(0, 110);
+    return new Error(`انتهت المهلة${stage}. العلبة لم ترد في الوقت المحدد؛ تحقق من الإشارة ومن أن واجهة الإدارة لا تنشغل بمستخدم آخر. (تفصيل: ${detail})`);
   }
   if (/UnknownHostException|unable to resolve/i.test(raw)) return new Error('تعذر العثور على عنوان الجهاز. راجع عنوان IP.');
   if (/failed to fetch|network|cleartext/i.test(raw)) return new Error(protocol === 'https'
@@ -226,7 +229,7 @@ export async function probeDeviceCertificate(input: ConnectInput): Promise<Certi
   if (input.protocol !== 'https') throw new Error('فحص الشهادة متاح عند اختيار HTTPS فقط.');
   try {
     // TLS handshake only: no HTTP request is sent and no credentials leave the app.
-    return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/`, ...(input.quick ? QUICK_TIMEOUTS : {}) });
+    return await AirOsHttp.probeCertificate({ url: `https://${input.ip}:${port}/` });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw errorForNetwork(new Error(`[GET / TLS-handshake] ${detail}`), 'https');
@@ -294,7 +297,6 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       response = await AirOsHttp.request({
         url: `${baseUrl}${path}`, method, headers, data: options.body,
         tlsPin: input.protocol === 'https' ? tlsPin : undefined,
-        ...(input.quick ? QUICK_TIMEOUTS : {}),
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -335,10 +337,11 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
     try { parsed = parseLooseJson(raw.text); }
     catch {
       if (LOGIN_FORM.test(raw.text)) throw new SessionExpired(`أعاد الجهاز صفحة الدخول بدل بيانات ${route}؛ الجلسة غير مؤسسة.`);
+      // An empty answer (HTTP 200/204) to an authenticated status request is how this firmware answers a dropped session.
+      if (raw.text.trim() === '' && (raw.status === 200 || raw.status === 204)) throw new SessionExpired(`ردّ الجهاز على ${route} بجواب فارغ (HTTP ${raw.status})؛ غالبًا انتهت الجلسة.`);
       const ctype = headerValue(raw.headers, 'content-type') || '—';
       const head = raw.text.replace(/\s+/g, ' ').trim().slice(0, 160) || '(فارغ)';
-      const nonJson = `استجاب الجهاز على ${route} بمحتوى ليس JSON${HTML_PAGE.test(raw.text) ? ' (صفحة HTML)' : ''}. [HTTP ${raw.status}، النوع=${ctype}، الطول=${raw.text.length}، البداية: ${head}]`;
-      throw raw.text.trim() === '' ? new EmptyAnswer(nonJson) : new AirOsError(nonJson);
+      throw new AirOsError(`استجاب الجهاز على ${route} بمحتوى ليس JSON${HTML_PAGE.test(raw.text) ? ' (صفحة HTML)' : ''}. [HTTP ${raw.status}، النوع=${ctype}، الطول=${raw.text.length}، البداية: ${head}]`);
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new AirOsError(`صيغة استجابة ${route} غير مدعومة.`);
     return parsed as Record<string, unknown>;
@@ -551,12 +554,17 @@ export async function connectReal(input: ConnectInput, tlsPin = ''): Promise<Rea
       },
       readStatus: async () => {
         try {
-          let nextStatus: Record<string, unknown>;
-          try { nextStatus = await getJson('/status.cgi'); }
-          catch (error) {
-            if (!(error instanceof SessionExpired || error instanceof EmptyAnswer)) throw error;
-            nextStatus = await establish(); // log in again only when the device dropped the session
+          let nextStatus: Record<string, unknown> | null = null;
+          for (let attempt = 1; attempt <= 3 && nextStatus === null; attempt += 1) {
+            try { nextStatus = await getJson('/status.cgi'); }
+            catch (error) {
+              if (error instanceof SessionExpired) { nextStatus = await establish(); break; } // log in again only when the device dropped the session
+              const text = error instanceof Error ? error.message : String(error);
+              if (attempt < 3 && /timeout|timed out/i.test(text)) { await new Promise((resolve) => setTimeout(resolve, 2000 * attempt)); continue; } // slow device: retry
+              throw error;
+            }
           }
+          if (nextStatus === null) throw new AirOsError('لم يرد الجهاز على قراءة الحالة.');
           const nextWarnings: string[] = [];
           const nextPublicInfo = await fetchPublicInfo(nextWarnings);
           const nextStations = await fetchStations();

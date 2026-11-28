@@ -14,6 +14,9 @@ interface DeviceWebPlugin {
 }
 const DeviceWeb = registerPlugin<DeviceWebPlugin>('DeviceWeb');
 
+/** Adjustable from the UI (fields «المهلات»). */
+export const webSettings = { toolTimeoutMs: 180_000, deviceTimeoutMs: 30_000 };
+
 export const deviceWebAvailable = (): boolean => Capacitor.isPluginAvailable('DeviceWeb');
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -22,7 +25,9 @@ async function evalJson<T>(body: string): Promise<T | null> {
   const { value } = await DeviceWeb.eval({ script: `(function(){try{return JSON.stringify((function(){${body}})());}catch(e){return JSON.stringify({__error:String(e&&e.message||e)});}})()` });
   if (!value || value === 'null') return null;
   const text = JSON.parse(value) as string; // evaluateJavascript hands back the returned string JSON-encoded
-  return text ? (JSON.parse(text) as T) : null;
+  const parsed = text ? (JSON.parse(text) as T & { __error?: string }) : null;
+  if (parsed && typeof parsed === 'object' && '__error' in parsed && parsed.__error) throw new Error(`خطأ داخل صفحة الجهاز: ${parsed.__error}`);
+  return parsed;
 }
 async function waitFor<T>(body: string, done: (value: T | null) => boolean, timeoutMs: number, everyMs = 1000): Promise<T | null> {
   const end = Date.now() + timeoutMs;
@@ -45,9 +50,11 @@ async function ensureLoggedIn(path: string, session: ReturnType<RealConnection['
 
 async function withPage<T>(conn: RealConnection, path: string, work: () => Promise<T>): Promise<T> {
   if (!deviceWebAvailable()) throw new Error('هذه الميزة تعمل داخل تطبيق أندرويد فقط.');
-  await conn.readStatus(); // refreshes the session first, so the cookies handed to the WebView are valid
+  // Refresh the session first so the cookies handed to the WebView are valid. A slow device must not stop us here:
+  // if it fails, the page itself will show the login form and ensureLoggedIn() signs in.
+  try { await conn.readStatus(); } catch { /* continue with the cookies we have */ }
   const session = conn.webSession();
-  await DeviceWeb.open({ url: `${session.baseUrl}${path}`, cookies: session.cookies, tlsPin: session.tlsPin || undefined, timeoutMs: 60_000 });
+  await DeviceWeb.open({ url: `${session.baseUrl}${path}`, cookies: session.cookies, tlsPin: session.tlsPin || undefined, timeoutMs: Math.max(60_000, webSettings.deviceTimeoutMs * 2) });
   try {
     await ensureLoggedIn(path, session);
     return await work();
@@ -102,9 +109,18 @@ export async function setChannelViaPage(conn: RealConnection, mhz: number): Prom
 
 const num = (text?: string | null) => (text ? text.replace(',', '') : null);
 
+export interface SpeedHooks {
+  /** Max time to wait for the tool's result (default: the «مهلة اختبار الأداة» field). */
+  timeoutMs?: number;
+  onProgress?: (message: string) => void;
+  shouldStop?: () => boolean;
+}
+
 /** Runs the main node's «Network Speed Test» toward a unit and returns exactly what the tool displays. */
-export async function runSpeedViaPage(conn: RealConnection, target: SpeedTarget, timeoutMs = 150_000): Promise<SpeedResult> {
+export async function runSpeedViaPage(conn: RealConnection, target: SpeedTarget, hooks: SpeedHooks = {}): Promise<SpeedResult> {
+  const timeoutMs = hooks.timeoutMs ?? webSettings.toolTimeoutMs;
   return withPage(conn, '/sptest.cgi', async () => {
+    hooks.onProgress?.('فتح صفحة Speed Test في العلبة الرئيسية…');
     const ready = await waitFor<{ ok: boolean }>(`return {ok:!!document.getElementById('runtest')&&!!document.getElementById('dst_addr_input')&&document.readyState==='complete'};`, (v) => !!v?.ok, 60_000);
     if (!ready?.ok) throw new SpeedTestError('other', 'صفحة Speed Test لم تُحمَّل في الوقت المحدد.');
     const filled = await evalJson<{ ok: boolean }>(`function setv(id,v){var e=document.getElementById(id);if(!e)return false;e.removeAttribute('disabled');e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;}var sel=document.getElementById('dst_addr_select');if(sel){var man=Array.prototype.filter.call(sel.options,function(o){return /manual/i.test(o.text)||/manual/i.test(o.value);})[0];if(man&&sel.value!==man.value){sel.value=man.value;sel.dispatchEvent(new Event('change',{bubbles:true}));if(window.jQuery)window.jQuery(sel).trigger('change');}}var ok=setv('dst_addr_input',${JSON.stringify(target.ip)})&&setv('auth_user',${JSON.stringify(target.username)})&&setv('auth_password',${JSON.stringify(target.password)})&&setv('launcher_port',${JSON.stringify(target.port)});return {ok:ok};`);
@@ -115,15 +131,18 @@ export async function runSpeedViaPage(conn: RealConnection, target: SpeedTarget,
     let previous = '';
     let stable = 0;
     while (Date.now() - started < timeoutMs) {
+      if (hooks.shouldStop?.()) throw new SpeedTestError('stopped', 'أوقفت الفحص.');
       await sleep(2000);
+      const elapsed = Math.round((Date.now() - started) / 1000);
+      hooks.onProgress?.(`الأداة تعمل… ${elapsed} ث (الحد الأقصى ${Math.round(timeoutMs / 1000)} ث)`);
       let state: { t: string; dis: boolean } | null = null;
       try { state = await evalJson<{ t: string; dis: boolean }>(`var b=document.getElementById('runtest');return {t:document.body?document.body.innerText.slice(0,3000):'',dis:!!(b&&b.disabled)};`); } catch { continue; }
       if (!state) continue;
       const error = /Error:?\s*([^\n]+)/i.exec(state.t);
       if (error) {
         const message = error[1].trim();
-        if (/credentials?|invalid|password|login/i.test(message)) throw new SpeedTestError('credentials', 'اليوزر أو الباسورد خطأ (رفضتهما الأداة).');
-        if (/unreach|time ?out|connect|route|refused/i.test(message)) throw new SpeedTestError('unreachable', `تعذر الوصول إلى العلبة: ${message}`);
+        if (/credential|password|user ?name|authentic|login/i.test(message)) throw new SpeedTestError('credentials', 'اليوزر أو الباسورد خطأ (رفضتهما الأداة).');
+        if (/unreach|time ?out|timed out|connect|route|refused|no response|not respond/i.test(message)) throw new SpeedTestError('unreachable', `تعذر الوصول إلى العلبة: ${message}`);
         throw new SpeedTestError('other', `خطأ من الأداة: ${message}`);
       }
       const rx = /RX:\s*([\d.,]+)\s*([A-Za-z]+)/i.exec(state.t);
@@ -142,21 +161,27 @@ export async function runSpeedViaPage(conn: RealConnection, target: SpeedTarget,
         }
       }
     }
-    throw new SpeedTestError('other', 'انتهت مهلة الأداة دون نتيجة.');
+    throw new SpeedTestError('timeout', `انتهت مهلة الأداة (${Math.round(timeoutMs / 1000)} ثانية) دون نتيجة. زد «مهلة اختبار الأداة» إن كان الاختبار يحتاج وقتًا أطول.`);
   });
 }
 
-/** Password check through the tool: numbers back = the unit accepted the login; "credentials invalid" = wrong password. */
-export async function verifyViaTool(conn: RealConnection, target: SpeedTarget): Promise<{ auth: 'ok' | 'bad' | 'error'; message: string; speed?: SpeedResult; port: string }> {
-  const ports = [...new Set([target.port || '80', '80', '443'])];
+/**
+ * Password check through the tool: numbers back = the unit accepted the login; "credentials invalid" = wrong password.
+ * The other web port is tried only when the tool says it could not reach the unit; a hang (timeout) or a stop never retries.
+ */
+export async function verifyViaTool(conn: RealConnection, target: SpeedTarget, hooks: SpeedHooks = {}): Promise<{ auth: 'ok' | 'bad' | 'error'; message: string; speed?: SpeedResult; port: string }> {
+  const first = target.port || '80';
+  const ports = [first, first === '80' ? '443' : '80'];
   let last = 'تعذر الفحص.';
   for (const port of ports) {
     try {
-      const speed = await runSpeedViaPage(conn, { ...target, port });
+      hooks.onProgress?.(`أداة Speed Test ← المنفذ ${port}…`);
+      const speed = await runSpeedViaPage(conn, { ...target, port }, hooks);
       return { auth: 'ok', message: `نجح اختبار الأداة على المنفذ ${port} (اليوزر والباسورد مقبولان).`, speed, port };
     } catch (error) {
       if (error instanceof SpeedTestError) {
         if (error.kind === 'credentials') return { auth: 'bad', message: error.message, port };
+        if (error.kind === 'timeout' || error.kind === 'stopped') return { auth: 'error', message: error.message, port };
         last = error.message;
         continue; // unreachable/other: try the other web port
       }
